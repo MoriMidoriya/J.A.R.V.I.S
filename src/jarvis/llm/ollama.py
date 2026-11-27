@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
@@ -19,6 +20,12 @@ from typing import Any
 
 import httpx
 from loguru import logger
+
+from jarvis import winjob
+
+# Returned by an `on_text` callback to stop the generation right there (the HTTP stream is closed, which makes Ollama
+# abort the request). The agent uses it to cut a reply short as soon as its first words show which lane it belongs to.
+STOP: Any = object()
 
 
 @dataclass
@@ -108,8 +115,9 @@ class OllamaClient:
         max_tokens: int = 400,
         timeout: float = 60.0,
         think: bool | None = False,
-    ) -> tuple[str, list[dict[str, Any]], OllamaStats, int | None]:
-        """Returns (text, raw tool_calls, stats, first_token_ms). `on_text` receives text deltas as they stream.
+    ) -> tuple[str, list[dict[str, Any]], OllamaStats, int | None, bool]:
+        """Returns (text, raw tool_calls, stats, first_token_ms, stopped). `on_text` receives text deltas as they
+        stream; if it returns `STOP` the generation is aborted (`stopped` is then True and `stats` are empty).
 
         `think=None` omits the flag: reasoning models then think natively and Ollama returns the chain of thought in
         `message.thinking`, which we ignore — only `content` and `tool_calls` reach the caller.
@@ -130,6 +138,7 @@ class OllamaClient:
         text = ""
         tool_calls: list[dict[str, Any]] = []
         stats = OllamaStats()
+        stopped = False
         async with self._http().stream("POST", "/api/chat", json=body, timeout=httpx.Timeout(timeout, connect=5.0)) as r:
             if r.status_code != 200:
                 detail = (await r.aread()).decode("utf-8", "replace")[:300]
@@ -145,13 +154,17 @@ class OllamaClient:
                 calls = msg.get("tool_calls") or []
                 if (delta or calls) and first is None:
                     first = int((time.perf_counter() - t0) * 1000)
+                tool_calls.extend(calls)
                 if delta:
                     text += delta
                     if on_text:
                         res = on_text(delta)
                         if res is not None and hasattr(res, "__await__"):
-                            await res
-                tool_calls.extend(calls)
+                            res = await res
+                        if res is STOP:
+                            # Leaving the `async with` closes the connection mid-body; Ollama notices and stops generating.
+                            stopped = True
+                            break
                 if j.get("done"):
                     stats = OllamaStats(
                         prompt_tokens=j.get("prompt_eval_count", 0),
@@ -160,7 +173,40 @@ class OllamaClient:
                         gen_tokens=j.get("eval_count", 0),
                         gen_s=j.get("eval_duration", 0) / 1e9,
                     )
-        return text, tool_calls, stats, first
+        return text, tool_calls, stats, first, stopped
+
+    async def chat_json(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        schema: dict[str, Any],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 40,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """One short, non-streamed reply that Ollama constrains to a JSON schema (`format`), at temperature 0 — for
+        putting a multiple-choice question to the model about the conversation so far. `tools` should be passed
+        whenever the chat requests pass them, so the prompt prefix (and with it the prompt cache) stays the same.
+        Returns {} if the reply is not valid JSON; raises on HTTP errors."""
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": to_ollama_messages(messages),
+            "stream": False,
+            "format": schema,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": {"num_ctx": self.num_ctx, "temperature": 0, "num_predict": max_tokens},
+        }
+        if tools:
+            body["tools"] = tools
+        r = await self._http().post("/api/chat", json=body, timeout=httpx.Timeout(timeout, connect=5.0))
+        r.raise_for_status()
+        try:
+            reply = json.loads((r.json().get("message") or {}).get("content") or "{}")
+        except ValueError:
+            return {}
+        return reply if isinstance(reply, dict) else {}
 
     async def unload(self, model: str, wait_s: float = 5.0) -> None:
         """Evict a model from VRAM and wait until it is really gone.
@@ -205,15 +251,44 @@ def is_up(base_url: str, timeout: float = 2.0) -> bool:
         return False
 
 
+_server: subprocess.Popen | None = None  # the `ollama serve` we started ourselves, if any
+_server_job: int | None = None  # kill-on-close job holding it (and its model runners)
+
+
+def _find_exe() -> str | None:
+    exe = shutil.which("ollama")
+    if exe:
+        return exe
+    cand = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+    return str(cand) if cand.exists() else None
+
+
 def _launch() -> str:
-    """Prefer the tray app (keeps running after we exit, like a normal install); fall back to `ollama serve`."""
-    tray = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
-    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    if tray.exists():
-        subprocess.Popen([str(tray)], creationflags=flags, close_fds=True)
-        return f"tray app ({tray})"
-    subprocess.Popen(["ollama", "serve"], creationflags=flags | subprocess.CREATE_NO_WINDOW, close_fds=True)
-    return "ollama serve"
+    """Start the Ollama *server* (`ollama serve`) with no window at all.
+
+    Not the desktop app (`ollama app.exe`): started by another program it opens its chat window, and it runs a
+    PowerShell probe of its own that flashes a terminal — both popped up on every Jarvis start (traced 2026-11-27).
+
+    CREATE_NO_WINDOW gives the server a hidden console that its model runners inherit, so nothing is ever drawn.
+    The server is put in a kill-on-close job: an Ollama that Jarvis started lives exactly as long as Jarvis and frees
+    its VRAM when he quits. An Ollama that was already running (yours) is simply used and never touched.
+    """
+    global _server, _server_job
+    exe = _find_exe()
+    if exe is None:
+        raise FileNotFoundError("ollama.exe not found — is Ollama installed? (winget install Ollama.Ollama)")
+    _server = subprocess.Popen(
+        [exe, "serve"],
+        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    _server_job = _server_job or winjob.make_kill_on_close_job()
+    if not winjob.assign(_server_job, _server._handle):  # type: ignore[attr-defined]
+        logger.debug("could not tie the Ollama server to this process; it will keep running after Jarvis exits")
+    return f"`ollama serve` (pid {_server.pid}, no window)"
 
 
 def ensure_running(base_url: str, wait_s: float = 25.0) -> bool:

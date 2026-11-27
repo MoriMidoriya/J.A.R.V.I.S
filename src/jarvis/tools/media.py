@@ -107,9 +107,21 @@ def change_brightness(delta: Annotated[int, Field(ge=-100, le=100, description="
     return f"Brightness {cur_v}% → {new}%."
 
 
+# Windows has one play/pause media key, so "play", "pause" and "resume" are all that key. They are accepted because
+# that is what the model naturally sends for "pause the music" — rejecting it made him apologise instead of pausing.
+_MEDIA_ALIASES = {"play": "play_pause", "pause": "play_pause", "resume": "play_pause", "toggle": "play_pause", "skip": "next", "back": "previous"}
+MediaAction = Literal["play_pause", "play", "pause", "resume", "toggle", "next", "skip", "previous", "back", "stop"]
+
+
 @tool(summary="Media: {action}")
-def media_control(action: Annotated[Literal["play_pause", "next", "previous", "stop"], Field(description="Transport control for whatever is playing (Spotify, YouTube, VLC…)")]) -> str:
+def media_control(
+    action: Annotated[
+        MediaAction,
+        Field(description="Transport control for whatever is playing (Spotify, YouTube, VLC…): play / pause / resume (all press the play-pause key), next, previous, stop"),
+    ],
+) -> str:
     """Play/pause, skip or stop the currently playing media in any app."""
-    _press_vk(VK[action])
-    logger.debug("media key {}", action)
-    return {"play_pause": "Toggled play/pause.", "next": "Skipped to the next track.", "previous": "Went to the previous track.", "stop": "Stopped playback."}[action]
+    key = _MEDIA_ALIASES.get(action, action)
+    _press_vk(VK[key])
+    logger.debug("media key {} ({})", key, action)
+    return {"play_pause": "Pressed play/pause.", "next": "Skipped to the next track.", "previous": "Went to the previous track.", "stop": "Stopped playback."}[key]

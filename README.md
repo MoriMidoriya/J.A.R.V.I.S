@@ -12,20 +12,21 @@ Voice-first, local-first AI assistant for Windows with full PC control and an Ir
 | Wake word | "Hey Jarvis" (openWakeWord, offline) — works mid-sentence to interrupt him |
 | Speech → text | faster-whisper `large-v3-turbo` on your GPU (~150 ms) |
 | Brain | Ollama `qwen3:8b` locally by default; any Claude / GPT / Gemini / Groq model via API key |
+| Talks back | not only commands: ask him anything, argue about hot dogs, tell him about your day — he answers in character (dry, British, opinionated) instead of "How can I assist you?" |
 | Voice | Kokoro-82M, British male (`bm_george`), streamed sentence by sentence |
-| PC control (47 tools) | open/close/switch apps and windows, find & open files/folders/movies (Everything index), volume/mute/brightness, play-pause/skip, lock/sleep/shutdown/restart, Wi-Fi/Bluetooth, clipboard, type text & shortcuts, screenshots, PowerShell, open sites, web/YouTube search, system & network status |
+| PC control (51 tools) | open/close/switch apps and windows, find & open files/folders/movies (Everything index), volume/mute/brightness, play-pause/skip, lock/sleep/shutdown/restart, Wi-Fi/Bluetooth, clipboard, type text & shortcuts, screenshots, PowerShell, open sites, web/YouTube search, system & network status |
 | Sees the screen | "what's on my screen?" / "read that error" → local vision model (qwen2.5vl) |
 | Remembers | "remember my car is on level 3" → persistent facts, injected into every conversation |
 | Reminders & timers | "remind me to call mum at 7 pm", "set a 12 minute timer for the pasta" → spoken when due, survive restarts |
 | Weather & web | Open-Meteo weather (no key), reads web pages aloud/summarises |
 | Safety | risky actions ask for spoken confirmation; PowerShell only behind confirmation + audit log; file access limited to allow-listed folders |
-| Follow-ups | after a reply you have 8 s to speak again without the wake word |
+| Follow-ups | after a reply you have 8 s to speak again without the wake word (so a conversation flows); speech he is unsure about in that window — other people, the TV — is ignored |
 | HUD | transparent always-on-top arc reactor: concentric instrument rings whose bars lengthen with the spectrum of his voice (cyan idle/speaking, amber listening, racing rings while thinking); conversation unfolds beside it while he's engaged, then folds away; side instruments (audio, spectrum, system, clock, globe, latencies) in the bigger modes; tray icon tinted by state; three layout modes with an animated switch between them |
 | Stays out of the way | click-through in the corner; hide it completely (hotkey, tray, settings or "hide yourself") and he keeps listening; optional auto-hide while idle; settings drawer to pick the corner, size, brightness and which instruments show — or just tell him ("move to the top left", "hide the clock") |
 | Text-only mode | "text mode" / the speaker icon / the tray: he shows his replies instead of speaking them and keeps listening; "speak again" turns the voice back on |
 | Type or drop images | `Ctrl+Shift+J` opens the text box — typed commands behave exactly like spoken ones; drag-drop / paste an image and ask about it |
 | Picks up where you left off | conversations are saved; after a restart (within 6 h) he still knows what you were talking about |
-| Starts without a terminal | `uv run jarvis shortcut` puts **JARVIS** in the Start Menu (`--desktop` for a Desktop icon); `uv run jarvis autostart on` launches him silently at sign-in. "Power down" (or the tray) shuts him off |
+| Starts without a terminal | `uv run jarvis shortcut` puts **JARVIS** in the Start Menu (`--desktop` for a Desktop icon); `uv run jarvis autostart on` launches him silently at sign-in — no console and no Ollama window flash up. Launching him again while he runs just brings his HUD back. "Power down" (or the tray) shuts him off |
 
 ## Requirements
 
@@ -81,12 +82,14 @@ uv run jarvis shortcut             # Start Menu shortcut "JARVIS" (no terminal n
 
 Boot takes ~11 s with warm caches (loading models onto the GPU; up to a minute the first time after a reboot); the HUD
 appears within a second and plays its boot sequence meanwhile. Jarvis says *"Systems online"* when ready. If Ollama
-isn't running he starts it himself; the language model may take another minute after a cold reboot and he'll tell you
-if you ask something before it's ready.
+isn't running he starts its server himself — windowless, no Ollama app or terminal popping up — and stops it again
+when he quits (an Ollama you started yourself is used and left alone). The language model may take another minute
+after a cold reboot and he'll tell you if you ask something before it's ready.
 
 `jarvis run` is two processes: the window, and the voice backend it spawns (`jarvis run --no-ui`). The backend can
 never outlive the window (Windows Job Object), is restarted if it crashes, and a crash in the window's Chromium never
-takes your assistant down. Conversations are saved to `data/jarvis.db`; if you restart within `memory.resume_hours`
+takes your assistant down. Only one Jarvis runs at a time: starting him again shows the running one's HUD.
+Conversations are saved to `data/jarvis.db`; if you restart within `memory.resume_hours`
 (6) he continues the thread ("what did I just ask you?" works). `/reset` in `jarvis chat` starts a clean slate.
 
 ### The HUD
@@ -126,12 +129,24 @@ voice; white-blue thinking — pulses chase around the ring; red if the link dro
 - "Hey Jarvis, remind me to call mum at 7 pm" / "set a timer for 12 minutes" / "what reminders do I have?"
 - "Hey Jarvis, remember that my passport is in the top drawer" / "where's my passport?"
 - "Hey Jarvis, lock the PC" / "shut down in 10 minutes" (asks you to confirm) / "cancel the shutdown"
-- "Hey Jarvis, stop" interrupts speech; "thanks" ends the exchange
+- "Hey Jarvis, what's up?" / "tell me a joke" / "is a hot dog a sandwich?" / "what do you run on?" / "I had a rough day" —
+  just talk; keep going without the wake word while the reactor is amber
+- "Hey Jarvis, stop" interrupts speech; "stop", "never mind" or "thanks" ends the exchange (he stops listening for
+  follow-ups until the next "Hey Jarvis")
+
+How he tells a chat from a command: every request first goes to the model with the tools attached. If it calls a tool,
+it is a command. If it starts talking instead, that reply is dropped after its first words, the model is asked one
+multiple-choice question ("which tool does this — or none?") as a second opinion, and unless that names a lookup tool
+the same request is asked again with a cue that puts him in conversation mode. A small local model cannot chat and
+call 51 tools from one prompt; details and measurements in `src/jarvis/llm/agent.py`. The detour costs about half a
+second before his first word.
 
 ## Configure
 
 Everything lives in `config/settings.yaml` (model, voice, wake sensitivity, hot window, devices…) and
-`config/permissions.yaml` (what needs confirmation, which folders are reachable). Persona text is `config/persona.md`.
+`config/permissions.yaml` (what needs confirmation, which folders are reachable). His character is `config/persona.md`
+(who he is, how he talks, when he acts); `config/examples.yaml` holds a few example exchanges he imitates. Any setting
+can also be overridden with an environment variable `JARVIS__SECTION__KEY` (or a line in `.env`).
 HUD looks (corner, size, brightness, instruments…) are easier from the HUD's own settings drawer; those are saved to
 `data/ui.json` and override the `ui:` defaults in the yaml.
 
@@ -149,7 +164,7 @@ llm:
 ## Project layout
 
 ```
-config/        settings.yaml, permissions.yaml, persona.md
+config/        settings.yaml, permissions.yaml, persona.md, examples.yaml
 src/jarvis/    app.py (boot), voice.py (state machine), audio/, stt/, tts/, llm/, tools/, memory/,
                server/ (FastAPI + WebSocket hub), ui/ (PySide6 overlay window, backend launcher, shortcuts, autostart)
 hud/           Vite + TypeScript + Three.js HUD → hud/dist (built once; npm run dev for hot reload)

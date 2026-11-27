@@ -28,7 +28,7 @@ from typing import Annotated, Any, Literal
 from loguru import logger
 from pydantic import Field, ValidationError
 
-from jarvis.config import TILES, Corner, UICfg
+from jarvis.config import TILES, Corner, UICfg, get_settings
 from jarvis.events import Event, UiCommand
 from jarvis.tools.registry import ToolError, registry, tool
 
@@ -51,6 +51,11 @@ def set_hooks(
     _window_attached = window_attached
     _set_prefs = set_prefs
     _current_prefs = current_prefs
+
+
+def _title() -> str:
+    """How the user is addressed (`assistant.user_title`) — these tools' replies are spoken verbatim."""
+    return get_settings().assistant.user_title
 
 
 async def _apply(patch: dict[str, Any]) -> None:
@@ -100,7 +105,7 @@ async def text_mode(
     'go silent', 'be quiet from now on', 'mute yourself' (enabled=true) and 'speak again', 'voice mode', 'unmute yourself',
     'talk to me again' (enabled=false). This is about Jarvis speaking, NOT the PC's volume — for that use the volume tools."""
     await _apply({"text_only": enabled})
-    return "Text-only mode, sir — I'll keep my replies on screen." if enabled else "Voice back on, sir."
+    return f"Text-only mode, {_title()} — I'll keep my replies on screen." if enabled else f"Voice back on, {_title()}."
 
 
 TILE_NAMES = {"wave": "audio", "spectrum": "spectrum", "system": "system gauges", "radar": "telemetry", "clock": "clock", "globe": "globe", "pipeline": "pipeline"}
@@ -289,22 +294,23 @@ async def hud_settings(
         await _apply(patch)
     parts = []
     if said:
-        parts.append("Done, sir: " + "; ".join(said) + ".")
+        parts.append(f"Done, {_title()}: " + "; ".join(said) + ".")
     if already:
-        parts.append(("Already so, sir: " if not said else "The rest was already so: ") + "; ".join(already) + ".")
+        parts.append((f"Already so, {_title()}: " if not said else "The rest was already so: ") + "; ".join(already) + ".")
     return " ".join(parts)
 
 
-@tool(summary="Shut down Jarvis", confirm_prompt="Shut me down, sir — the assistant, not the PC?", speak_result=True)
+@tool(summary="Shut down Jarvis", confirm_prompt="Shut me down, {title} — the assistant, not the PC?", speak_result=True)
 async def quit_jarvis() -> str:
     """Quit J.A.R.V.I.S. itself — the assistant program and its HUD — NOT the computer. Use for 'shut yourself down',
     'power down', 'go offline', 'quit', 'exit', 'that's all for today, you can switch off'. For the PC use shutdown_pc.
+    This is an ordinary, welcome request (it is how the user closes the program): never refuse it or argue.
     You MUST call this tool to power down — saying goodbye without calling it does nothing. It asks for confirmation."""
     bus = registry.bus
     if bus is None:
         raise ToolError("Cannot reach the HUD bus.")
     asyncio.get_running_loop().create_task(_shutdown_after_farewell(bus))
-    return "Powering down, sir. Goodbye."
+    return f"Powering down, {_title()}. Goodbye."
 
 
 async def _shutdown_after_farewell(bus) -> None:

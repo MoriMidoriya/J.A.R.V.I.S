@@ -62,6 +62,8 @@ def web_search(
     query: Annotated[str, Field(description="What to search for")],
     engine: Annotated[Literal["google", "bing", "duckduckgo", "youtube", "github", "wikipedia", "amazon", "maps"], Field(description="Where to search")] = "google",
 ) -> str:
-    """Open a web search for the query in the browser (Google by default; use engine='youtube' to search YouTube)."""
+    """Open a web search for the query in the browser (Google by default; use engine='youtube' to search YouTube).
+    Only when asked to search, look something up or find it online — it opens a browser tab and tells you nothing, so
+    answer questions from your own knowledge instead of searching."""
     _open(SEARCH_ENGINES[engine].format(q=quote_plus(query)))
     return f"Searching {engine} for '{query}'."

@@ -12,6 +12,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from jarvis.config import ROOT, Settings
+from jarvis.events import UiCommand
 from jarvis.server.hub import Hub
 
 HUD_DIST = ROOT / "hud" / "dist"
@@ -57,6 +58,12 @@ def build_app(settings: Settings, hub: Hub, agent) -> FastAPI:
     async def interrupt() -> dict[str, bool]:
         if hub.pipeline is not None:
             await hub.pipeline.interrupt()
+        return {"ok": True}
+
+    @app.post("/show")
+    async def show() -> dict[str, bool]:
+        """Bring the HUD back if it is hidden — sent by a second `jarvis run` instead of starting a second copy."""
+        await hub.bus.emit(UiCommand(action="show"))
         return {"ok": True}
 
     @app.post("/shutdown")

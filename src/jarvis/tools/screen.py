@@ -56,7 +56,9 @@ async def describe_screen(
     question: Annotated[str, Field(description="What to look for or answer, e.g. 'what is on my screen?', 'read the error message', 'what song is playing?'")] = "Describe what is on the screen.",
     monitor: Annotated[int, Field(ge=0, le=8, description="0 = all screens, 1 = primary…")] = 1,
 ) -> str:
-    """Look at the screen with the vision model and answer a question about it (reads text, UI, images)."""
+    """Look at the screen with the vision model and answer a question about it (reads text, UI, images). Only for
+    requests about the screen itself — "what's on my screen?", "what am I looking at?", "read that error". (For those,
+    the active-window title in your context is not enough: it is only the name of the window in front.)"""
     from jarvis.llm.router import LLMRouter
 
     s = get_settings()
@@ -76,7 +78,7 @@ async def describe_screen(
     except Exception as e:
         raise ToolError(f"Vision model failed: {e}") from e
     logger.info("describe_screen via {} in {:.1f}s", s.llm.vision, time.perf_counter() - t0)
-    return r.text or "I could not make anything out, sir."
+    return r.text or f"I could not make anything out, {s.assistant.user_title}."
 
 
 _router = None

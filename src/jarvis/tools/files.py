@@ -18,7 +18,7 @@ from jarvis.tools.registry import ToolError, tool
 
 JUNK_PARTS = {"node_modules", ".git", "__pycache__", "$recycle.bin", ".venv", "venv", "site-packages", "appdata", ".cache"}
 Kind = Literal["any", "file", "folder", "video", "audio", "image", "document", "pdf", "code", "archive"]
-When = Literal["any", "today", "yesterday", "thisweek", "lastweek", "thismonth", "lastmonth", "thisyear"]
+When = Literal["any", "today", "yesterday", "thisweek", "lastweek", "thismonth", "lastmonth", "thisyear", "lastyear"]
 Sort = Literal["recent", "name", "largest"]
 
 

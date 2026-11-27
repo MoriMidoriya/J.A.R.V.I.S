@@ -15,7 +15,6 @@ tiers:
     - set_bluetooth
     # things that can lose work
     - close_app
-    - delete_path
   dangerous:
     - run_powershell
 

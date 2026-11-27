@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -38,6 +39,12 @@ ALIASES: dict[str, str] = {
     "explorer": "explorer:",
     "file explorer": "explorer:",
     "files": "explorer:",
+    "computer": "thispc:",  # "open computer" means This PC — a fuzzy match used to land on "Computer Management"
+    "my computer": "thispc:",
+    "this computer": "thispc:",
+    "this pc": "thispc:",
+    "my pc": "thispc:",
+    "the pc": "thispc:",
     "settings": "ms-settings:",
     "windows settings": "ms-settings:",
     "task manager": "taskmgr:",
@@ -68,6 +75,7 @@ ALIASES: dict[str, str] = {
 DIRECT: dict[str, list[str]] = {
     "cmd:": ["cmd.exe"],
     "explorer:": ["explorer.exe"],
+    "thispc:": ["explorer.exe", "shell:MyComputerFolder"],
     "ms-settings:": ["explorer.exe", "ms-settings:"],
     "taskmgr:": ["taskmgr.exe"],
     "control:": ["control.exe"],
@@ -91,6 +99,11 @@ PROCESS_HINTS: dict[str, list[str]] = {
     "obs studio": ["obs64"],
     "cursor": ["Cursor"],
 }
+
+
+def _is_self(name: str) -> bool:
+    """"Jarvis", "J.A.R.V.I.S.", "JARVIS" — our own Start Menu shortcut. Opening it would start a second copy."""
+    return re.sub(r"[^a-z]", "", name.lower()) == "jarvis"
 
 
 def _load_index(force: bool = False) -> list[dict[str, str]]:
@@ -149,7 +162,7 @@ def resolve_app(name: str) -> tuple[str, str, float] | None:
         if target in DIRECT:
             return (q.title(), target, 100.0)
         q = target.lower()
-    apps = _load_index()
+    apps = [a for a in _load_index() if not _is_self(a["name"])]  # never a candidate: see open_app
     names = [a["name"] for a in apps]
     match = process.extractOne(q, names, scorer=fuzz.WRatio, processor=str.lower)
     if not match:
@@ -176,6 +189,8 @@ def _launch(target: str) -> None:
 @tool(summary="Open {name}")
 def open_app(name: Annotated[str, Field(description="Application name as the user said it, e.g. 'Spotify', 'Chrome', 'settings'")]) -> str:
     """Launch an installed application, Store app, or Windows utility by name. Use search_files + open_path for files."""
+    if _is_self(name):
+        raise ToolError("That is you — J.A.R.V.I.S. is already running. Ask which application was meant.")
     r = resolve_app(name)
     if r is None or r[2] < 60:
         best = f" Closest match was '{r[0]}'." if r else ""

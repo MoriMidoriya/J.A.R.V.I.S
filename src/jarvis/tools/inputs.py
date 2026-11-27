@@ -39,7 +39,8 @@ def set_clipboard(text: Annotated[str, Field(description="Text to place on the c
 
 @tool(summary="Type text")
 def type_text(text: Annotated[str, Field(description="Exact text to type into the active window")], press_enter: Annotated[bool, Field(description="Press Enter afterwards")] = False) -> str:
-    """Type text into whatever window is currently focused (as if on the keyboard)."""
+    """Type text into whatever window is currently focused (as if on the keyboard). Only when explicitly asked to type,
+    write or enter something ("type hello world", "write that into the box") — never as a way of saying something."""
     from pynput.keyboard import Controller, Key
 
     kb = Controller()

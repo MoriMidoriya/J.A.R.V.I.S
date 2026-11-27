@@ -129,7 +129,7 @@ def main(model_override: str | None = None, debug: bool = False) -> None:
         asyncio.run(_run(model_override))
     except KeyboardInterrupt:
         pass
-    console.print("\n[dim]Goodbye, sir.[/]")
+    console.print(f"\n[dim]Goodbye, {get_settings().assistant.user_title}.[/]")
     sys.exit(0)
 
 

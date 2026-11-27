@@ -132,17 +132,28 @@ def check_audio(r: Report) -> None:
 
 
 def check_ollama(r: Report) -> None:
+    """Ollama only runs while something needs it (Jarvis starts the server himself, windowless, and stops it when he
+    quits), so "not running" is normal: start it the same way for the length of this check."""
+    from jarvis.llm import ollama
+
     s = get_settings()
+    url = s.llm.ollama_base_url
+    was_up = ollama.is_up(url)
+    if not was_up and not ollama.ensure_running(url):
+        r.add("Ollama server", False, "not installed, or it would not start", "winget install Ollama.Ollama")
+        return
     try:
-        resp = httpx.get(f"{s.llm.ollama_base_url}/api/tags", timeout=3)
+        resp = httpx.get(f"{url}/api/tags", timeout=5)
         models = [m["name"] for m in resp.json().get("models", [])]
-        r.add("Ollama server", True, f"{len(models)} models: {', '.join(models) or '(none yet)'}")
-        wanted = dict.fromkeys(m.split("/", 1)[1] for m in (s.llm.primary, s.llm.fast, s.llm.vision) if m and m.startswith("ollama/"))
-        for w in wanted:  # de-duplicated, in order (primary and fast are usually the same model)
-            have = any(m == w or m.startswith(w + ":") for m in models)  # "qwen3:8b" exact, or "qwen3" → any tag
-            r.add(f"  model {w}", have, "pulled" if have else "missing", f"ollama pull {w}", warn=not have)
     except Exception as e:  # noqa: BLE001
-        r.add("Ollama server", False, f"{type(e).__name__}", "Start Ollama (it runs in the tray) or `winget install Ollama.Ollama`")
+        r.add("Ollama server", False, f"{type(e).__name__}: {e}", "winget install Ollama.Ollama")
+        return
+    note = "" if was_up else " (started for this check, the way Jarvis starts it; stops again when the check ends)"
+    r.add("Ollama server", True, f"{len(models)} models: {', '.join(models) or '(none yet)'}{note}")
+    wanted = dict.fromkeys(m.split("/", 1)[1] for m in (s.llm.primary, s.llm.vision, s.llm.fallback) if m and m.startswith("ollama/"))
+    for w in wanted:  # de-duplicated, in order
+        have = any(m == w or m.startswith(w + ":") for m in models)  # "qwen3:8b" exact, or "qwen3" → any tag
+        r.add(f"  model {w}", have, "pulled" if have else "missing", f"ollama pull {w}", warn=not have)
 
 
 def check_everything(r: Report) -> None:
@@ -185,7 +196,7 @@ def check_packages(r: Report) -> None:
         ("kokoro", "Kokoro TTS"),
         ("litellm", "LiteLLM"),
         ("PySide6.QtWebEngineWidgets", "PySide6 WebEngine"),
-        ("pywinauto", "pywinauto"),
+        ("win32gui", "pywin32"),
         ("pycaw.pycaw", "pycaw"),
     ]:
         ok, ver = _try_import(mod)
@@ -244,5 +255,5 @@ def run(verbose: bool = False) -> int:
     if r.failures:
         console.print(f"[red]{r.failures} hard failure(s).[/]")
     else:
-        console.print("[green]All systems nominal, sir.[/]")
+        console.print(f"[green]All systems nominal, {get_settings().assistant.user_title}.[/]")
     return 1 if r.failures else 0

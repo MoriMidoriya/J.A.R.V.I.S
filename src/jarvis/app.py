@@ -1,10 +1,11 @@
-"""Application wiring: builds every subsystem and runs the voice loop (and, from Phase 4, the HUD server).
+"""The backend process: builds every subsystem and runs the voice loop and the HUD server.
 
 Boot order matters for perceived latency:
   1. Audio stack (TTS, STT, wake word, VAD) loads in parallel threads (~10-20 s warm, ~60 s on first run).
   2. Jarvis says "Systems online" and starts listening. Fast-path intents ("daddy's home") work immediately.
-  3. The LLM warms in the background (cold load after a reboot can take 60-90 s). If you ask something before
-     it's ready, Jarvis says so and answers as soon as the model is up.
+  3. The LLM warms in the background: Ollama is started if it is not running (the server only, no window), then the
+     model is loaded (a cold load after a reboot can take 60-90 s). If you ask something before it's ready, Jarvis
+     says so and answers as soon as the model is up.
   4. A keep-alive pings Ollama every few minutes so the model never unloads while Jarvis is running.
 """
 
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import sys
 import time
 
@@ -38,6 +40,7 @@ from jarvis.tools import screen
 from jarvis.tools.all import registry
 from jarvis.tts import make_tts
 from jarvis.tts.speaker import Speaker
+from jarvis.ui.launcher import EXIT_PORT_BUSY
 from jarvis.voice import VoicePipeline
 
 LLM_WARMUP_TIMEOUT_S = 300
@@ -46,7 +49,7 @@ KEEPALIVE_EVERY_S = 600
 
 class JarvisApp:
     """The backend: voice pipeline + HUD server. Always runs in its own process (`jarvis run --no-ui` is exactly
-    this; `jarvis run` starts it as a child of the window process — see `ui.launcher`)."""
+    this; `jarvis run` is the window process, which starts it as its child — see `ui.launcher`)."""
 
     def __init__(self, settings: Settings) -> None:
         self.s = settings
@@ -139,6 +142,10 @@ class JarvisApp:
         except Exception as e:  # noqa: BLE001
             logger.warning("llm warmup failed: {}", e)
         self.llm_ready.set()
+        try:  # not worth delaying "ready" for: it only makes the *first* turn ~2 s quicker
+            await self.agent.prime()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("prompt priming skipped: {}", e)
         if self.router.is_local(self.s.llm.primary):
             spawn(self._keepalive(), "ollama-keepalive")
 
@@ -213,27 +220,26 @@ class JarvisApp:
                 logger.debug("keep-alive failed: {}", e)
 
 
-def main(ui: bool = True, debug: bool = False) -> None:
+def _port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex((host, port)) == 0
+
+
+def main(debug: bool = False) -> None:
+    """`jarvis run --no-ui`: the backend proper — voice pipeline + HUD server, one asyncio loop on the main thread.
+    (`jarvis run` is the HUD window, `ui.launcher.main`, which starts this as its child process.)"""
     s = get_settings()
-    if not ui:
-        # The backend proper: voice pipeline + HUD server, one asyncio loop on the main thread.
-        setup_logging(s, console_level="DEBUG" if debug else s.logging.level)
-        app = JarvisApp(s)
-        app.hub.on_shutdown = app.request_stop  # `POST /shutdown` from the HUD launcher
-        try:
-            asyncio.run(app.start())
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            logger.info("shutting down")
-        sys.exit(0)
-
-    # With the HUD: this process is the *window* (Qt must own the main thread — QtWebEngine insists) and the backend
-    # runs as a child process, talking to the window only through the local WebSocket/HTTP server. Two processes
-    # rather than a backend thread because Qt/Chromium in the same process slowed every model load by ~1.6x (D18).
-    from jarvis.ui.launcher import BackendProcess
-    from jarvis.ui.window import run_window
-
-    setup_logging(s, console_level="DEBUG" if debug else s.logging.level, name="hud")
-    with BackendProcess(s, debug=debug) as backend:
-        code = run_window(s, on_tick=backend.poll)
-        logger.info("HUD closed; stopping backend")
-    sys.exit(code)
+    setup_logging(s, console_level="DEBUG" if debug else s.logging.level)
+    if _port_in_use(s.ui.host, s.ui.port):
+        # A second backend would load every model again, open the same microphone and answer everything twice — with
+        # no HUD server of its own. (That happened once: two copies ran until Whisper failed for lack of memory.)
+        logger.error("port {} is already in use — is J.A.R.V.I.S. already running? Not starting a second backend.", s.ui.port)
+        sys.exit(EXIT_PORT_BUSY)
+    app = JarvisApp(s)
+    app.hub.on_shutdown = app.request_stop  # `POST /shutdown` from the HUD launcher
+    try:
+        asyncio.run(app.start())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("shutting down")
+    sys.exit(0)

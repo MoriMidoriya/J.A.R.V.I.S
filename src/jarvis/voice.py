@@ -221,15 +221,28 @@ class VoicePipeline:
             # Nothing intelligible (e.g. just the wake word). Keep listening; the 1.6 s prompt still applies.
             await self._start_listening(first=self._awaiting_first, hot=self._hot_window, prompted=self._prompted)
             return
+        floor = self.s.assistant.hot_window_min_confidence
+        if self._hot_window and tr.confidence is not None and tr.confidence < floor:
+            # Heard without the wake word, and the recogniser itself is unsure what it was: someone else in the room,
+            # the television, half a sentence. Not for us — keep the follow-up window open, but do not extend it.
+            logger.info("ignoring low-confidence follow-up ({:.2f} < {:.2f}): {!r}", tr.confidence, floor, tr.text)
+            since = self._listen_since
+            await self._start_listening(first=False, hot=True)
+            self._listen_since = since
+            return
         await self.bus.emit(TranscriptFinal(text=tr.text, source="voice"))
         await self.handle_text(tr.text, stt_ms=stt_ms)
 
     async def handle_text(self, text: str, *, stt_ms: int | None = None) -> None:
         """Route a user utterance (voice or typed) to a fast-path intent or the LLM agent. Never blocks."""
         intent = intents.match(text, self.s)
-        if intent is not None and intent.kind in ("greeting", "stop", "thanks"):
+        if intent is not None and intent.kind in ("greeting", "stop", "thanks", "farewell", "incomplete"):
             logger.info("fast-path intent: {}", intent.kind)
             self._run_turn(self._fast_turn(intent, stt_ms))
+            return
+        if intent is not None and intent.kind == "quit":
+            logger.info("fast-path intent: quit → quit_jarvis")
+            self._run_turn(self._agent_turn(text, stt_ms, direct=("quit_jarvis", {})))
             return
         self._run_turn(self._agent_turn(text, stt_ms))
 
@@ -280,8 +293,8 @@ class VoicePipeline:
         await self.set_state(State.SPEAKING)
         await self.speaker.say(reply)
         await self.bus.emit(Metrics(model="fast-path", stt_ms=stt_ms, llm_first_token_ms=0, tts_first_audio_ms=self.speaker.first_audio_ms, total_ms=int((time.perf_counter() - t0) * 1000)))
-        if intent.kind == "stop":
-            await self._go_idle()
+        if intent.kind in ("stop", "thanks", "farewell"):
+            await self._go_idle()  # these end the exchange: no follow-up window (say "Hey Jarvis" again)
         else:
             await self._start_listening(first=False, hot=True)
 
@@ -290,9 +303,18 @@ class VoicePipeline:
         await self.speaker.say(text)
         await self._start_listening(first=True, prompted=True)
 
-    async def _agent_turn(self, text: str, stt_ms: int | None, image_b64: str | None = None, image_mime: str = "image/png") -> None:
+    async def _agent_turn(
+        self,
+        text: str,
+        stt_ms: int | None,
+        image_b64: str | None = None,
+        image_mime: str = "image/png",
+        direct: tuple[str, dict] | None = None,
+    ) -> None:
+        """One turn through the agent. `direct=(tool, args)` runs that tool straight away (a fast-path command) instead
+        of asking the model — it needs no language model, so it works before the LLM has finished loading too."""
         await self.set_state(State.THINKING)
-        if not self.llm_ready.is_set():
+        if direct is None and not self.llm_ready.is_set():
             await self.set_state(State.SPEAKING)
             await self.speaker.say(f"One moment, {self.s.assistant.user_title} — my language model is still loading.")
             await self.set_state(State.THINKING)
@@ -308,7 +330,10 @@ class VoicePipeline:
             utter.feed(delta)
 
         try:
-            await self.agent.respond(text, on_text=on_text, image_b64=image_b64, image_mime=image_mime)
+            if direct is not None:
+                await self.agent.run_direct(text, direct[0], direct[1], on_text=on_text)
+            else:
+                await self.agent.respond(text, on_text=on_text, image_b64=image_b64, image_mime=image_mime)
             await self.set_state(State.SPEAKING)
             await utter.finish()
             logger.info("voice turn: stt {} ms, first audio {} ms after LLM start", stt_ms, self.speaker.first_audio_ms)

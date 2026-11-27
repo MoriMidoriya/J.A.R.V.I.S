@@ -58,10 +58,11 @@ class ToolSpec:
         return self._schema
 
     def render(self, template: str | None, args: dict[str, Any]) -> str:
+        """Fill a summary / confirm-prompt template with the call's arguments; `{title}` is how the user is addressed."""
         if not template:
             return f"{self.name}({', '.join(f'{k}={v!r}' for k, v in args.items())})"
         try:
-            return template.format(**args)
+            return template.format(**{"title": get_settings().assistant.user_title, **args})
         except (KeyError, IndexError):
             return template
 
@@ -154,7 +155,7 @@ class ToolRegistry:
                 return self._finish(
                     call_id, name, False,
                     f"NOT DONE: the user declined, so {name} was NOT executed and nothing changed. "
-                    "Do not retry. Acknowledge in a few words that you have not done it (e.g. 'Very well, sir, cancelled.').",
+                    f"Do not retry. Acknowledge in a few words that you have not done it (e.g. 'Very well, {self.settings.assistant.user_title}, cancelled.').",
                     f"{name}: declined",
                 )
 

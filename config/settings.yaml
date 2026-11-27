@@ -1,12 +1,13 @@
 # J.A.R.V.I.S. settings. Any value can be overridden via env var JARVIS__SECTION__KEY (see .env.example).
 
 assistant:
-  name: Jarvis
   user_title: sir
   user_name: Mori
   wake_word: hey_jarvis          # openWakeWord pre-trained model name, or path to a custom .onnx
   wake_threshold: 0.5
   hot_window_seconds: 8          # after Jarvis replies, listen for follow-ups without the wake word
+  hot_window_min_confidence: 0.5 # follow-ups (no wake word) the speech recogniser is less sure of than this are ignored:
+                                 # other people talking, the TV, half a sentence. 0 = answer everything he hears.
   language: en
   home_city: null                # weather default, e.g. "Pune"; null = locate by IP address
 
@@ -17,14 +18,26 @@ llm:
   #   anthropic/claude-sonnet-4-5, openai/gpt-4.1-mini, gemini/gemini-2.5-flash, groq/llama-3.3-70b-versatile (need keys in .env)
   # Evaluated and rejected 2026-10-10 (STATUS.md §10): Liquid LFM2.5 8B-A1B / 2.6B / 1.2B (33, 36, 18 of 44 tool calls vs 44/44 here).
   primary: ollama/qwen3:8b
-  fast: ollama/qwen3:8b          # reserved for short internal calls (classification, summaries)
   vision: ollama/qwen2.5vl:7b    # used when an image / screenshot is attached
   fallback: null                 # e.g. anthropic/claude-sonnet-4-5 — used if primary errors/times out
+  # Conversation lane: a small local model cannot both call 50 tools reliably and chat like a person from one prompt
+  # (measured: the tool prompt deflects 15 of 20 casual lines with "How can I assist you?"; the chatty prompt drops
+  # tool calls from 33/34 to 11/34). So a turn that needs no tool is answered by a second, conversational pass (+~0.25 s).
+  #   auto = on for local (ollama/…) models, off for cloud models | on | off (the old single-pass behaviour)
+  # Tone lives in config/persona.md; the example exchanges he imitates are in config/examples.yaml.
+  chat_lane: auto
   temperature: 0.6
   max_tokens: 400
   request_timeout_s: 60
+  # Ollama: if it is not running, Jarvis starts the server himself (`ollama serve`, no window) and stops it again when
+  # he quits. An Ollama you started yourself is simply used and left alone.
   ollama_base_url: http://127.0.0.1:11434
-  ollama_num_ctx: 8192
+  # Context window. The persona, the 51 tool schemas and the examples take ~6,100 tokens before a word of conversation,
+  # so 8192 left only ~1,700 for the conversation itself. Measured 2026-11-27 (qwen3:8b resident in VRAM):
+  #   8192 → 6.16 GB    12288 → 6.75 GB    16384 → 7.33 GB     (+ Whisper and Kokoro ≈ 1.9 GB; the card has 12.2 GB)
+  # If the conversation outgrows it anyway, the oldest half of the history is dropped (llm/agent.py `_trim`).
+  # Short of VRAM (a game running)? 8192 still works — he just remembers less of the conversation.
+  ollama_num_ctx: 12288
   ollama_keep_alive: 30m           # keep the model loaded in VRAM between turns
   max_tool_rounds: 6
   # Per-model overrides, keyed by model string (exact or prefix). Only needed for reasoning models that ignore `think: false`:
@@ -36,7 +49,7 @@ llm:
 stt:
   # faster-whisper large-v3-turbo kept over NVIDIA Parakeet-TDT 0.6B v3 (2026-10-10, STATUS.md §10.3): same accuracy on clean
   # speech, but Parakeet's WER doubles in noise, it has no vocabulary prompt, and its GPU build needs 3.6 GB VRAM vs 1.2 GB.
-  engine: faster_whisper         # faster_whisper | moonshine | openai | groq
+  engine: faster_whisper         # faster_whisper (local) | openai | groq (cloud, need the API key in .env)
   model: large-v3-turbo
   device: cuda                   # cuda | cpu | auto
   compute_type: int8_float16     # int8_float16 on GPU, int8 on CPU
@@ -57,8 +70,7 @@ audio:
   max_utterance_s: 15
 
 ui:
-  enabled: true
-  mode: compact                  # compact (click-through reactor in the corner) | panel (console) | cinematic (full screen)
+  mode: compact                 # compact (click-through reactor in the corner) | panel (console) | cinematic (full screen)
   host: 127.0.0.1
   port: 8765
   hotkey_text_input: <ctrl>+<shift>+j

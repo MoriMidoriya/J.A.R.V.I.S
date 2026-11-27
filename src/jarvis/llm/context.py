@@ -1,4 +1,6 @@
-"""Live context injected into the system prompt each turn (time, battery, active window, reminders)."""
+"""Live context for the model: slow-changing facts go into the system prompt (`build_stable_context`: date, machine,
+remembered facts), fast-changing ones are prepended to each user message as a bracketed line (`build_context`: time,
+battery, active window, pending reminders) — keeping the system prompt byte-identical so the prompt cache hits."""
 
 from __future__ import annotations
 
@@ -61,13 +63,17 @@ def build_stable_context() -> str:
     return "\n".join(lines)
 
 
-def build_context() -> str:
-    """Fast-changing facts → prepended to the user message each turn."""
+def build_context(window: bool = True) -> str:
+    """Fast-changing facts → prepended to the user message each turn.
+
+    `window=False` leaves the active-window title out: it matters for commands ("close this", "what am I looking
+    at?") but in small talk the model cannot resist commenting on whatever is on screen, and in the stored history
+    it is stale anyway."""
     now = datetime.now()
     parts = [f"{now.strftime('%H:%M')} {day_part(now)}"]
     if bl := battery_line():
         parts.append(bl.lower())
-    if title := active_window_title():
+    if window and (title := active_window_title()):
         parts.append(f"active window: {title[:100]}")
     for p in _providers:
         try:

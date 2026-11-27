@@ -1,4 +1,4 @@
-"""CLI entry point: `jarvis [doctor|chat|run|say]`."""
+"""CLI entry point: `jarvis [run|hud|chat|say|doctor|autostart|shortcut]` — `jarvis` alone is `jarvis run`."""
 
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ app = typer.Typer(help="J.A.R.V.I.S. — voice-first local AI assistant.", no_ar
 def _default(ctx: typer.Context) -> None:
     """With no subcommand, launch the full assistant (voice + HUD)."""
     if ctx.invoked_subcommand is None:
-        run()
+        # Explicit arguments: called as a plain function, the typer.Option(...) defaults are (truthy) objects, which
+        # made a bare `jarvis` start the backend without its HUD.
+        run(no_ui=False, mode=None, debug=False)
 
 
 @app.command()
@@ -52,13 +54,20 @@ def run(
     debug: bool = typer.Option(False, "--debug"),
 ) -> None:
     """Start the full assistant: wake word, voice loop, tools, HUD."""
-    from jarvis.app import main as app_main
-
     if mode:
         from jarvis.config import get_settings
 
         get_settings().ui.mode = mode  # type: ignore[assignment]
-    app_main(ui=not no_ui, debug=debug)
+    if no_ui:
+        from jarvis.app import main as backend_main
+
+        backend_main(debug=debug)
+    else:
+        # The window process: it starts the backend (`jarvis run --no-ui`) as its child. Imported separately so this
+        # process never loads the backend's modules (audio, models, tools) — see ui/launcher.py.
+        from jarvis.ui.launcher import main as window_main
+
+        window_main(debug=debug)
 
 
 @app.command()
