@@ -15,12 +15,17 @@ tiers:
     - set_bluetooth
     # things that can lose work
     - close_app
+    # the keyboard and the mouse: he says what he is about to type, press or click and in which window, and waits for
+    # your yes ("Type 'hello world' into Notepad?"). Delete these three lines and he acts at once.
+    - type_text
+    - press_keys
+    - mouse_click
   dangerous:
     - run_powershell
 
 # Notes on tools that stay "safe" on purpose (you asked for full control):
 #   window_action(close) — closes a single window via WM_CLOSE; the app still gets to prompt "save changes?"
-#   type_text / press_keys — operate the focused app; Jarvis only does this when you ask him to.
+#   mouse_scroll — scrolls the window in front; changes nothing.
 #   cancel_shutdown — undo, always safe.
 
 # Folders Jarvis may search/open/reveal. Expanded with %USERPROFILE% etc. Add extra drives as needed.

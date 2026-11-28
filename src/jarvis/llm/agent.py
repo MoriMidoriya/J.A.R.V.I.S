@@ -14,7 +14,7 @@ Spotify" with a witty remark and no tool). So:
                      register from "help desk" to "talk like yourself".
 
 Both lanes send the identical prefix (persona, tool schemas, examples, history), so Ollama's prompt cache still hits
-and the ~4,500 tokens of tool schemas are not re-evaluated: the detour costs roughly a quarter of a second. Cloud
+and the ~5,800 tokens of tool schemas are not re-evaluated: the detour costs roughly a quarter of a second. Cloud
 models manage both in one pass, so `llm.chat_lane: auto` only uses the second lane for local models.
 
 Around the lanes sit a few guards, each added because a measurement showed the need (see the comments at each):
@@ -24,7 +24,7 @@ Around the lanes sit a few guards, each added because a measurement showed the n
   pick_tool        instead of arguing with the model about either, ask it one multiple-choice question — which tool
                    does this, or none? — and then tell it to use exactly that tool (FORCE_CUE)
   _LOOKUP_TOOLS    the same question as a second opinion when it simply starts talking, for lookup tools only
-  _NEEDS_CUE       web_search / type_text only run when the request actually asks for them
+  _NEEDS_CUE       web_search / type_text / mouse_click / mouse_scroll only run when the request actually asks for them
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ _ING = (
     r"going\s+(?:offline|silent|quiet|dark)|hiding|dimming|folding|moving|enabling|disabling|activating|deactivating|entering|"
     r"engaging|resizing|enlarging|shrinking|returning|putting|changing|updating|configuring|sending|creating|adding|removing|"
     r"deleting|scheduling|running|checking|scanning|bringing|docking|repositioning|relocating|brightening|stopping|pausing|"
-    r"resuming|minimi[sz]ing|maximi[sz]ing|focusing|typing|pressing|capturing"
+    r"resuming|minimi[sz]ing|maximi[sz]ing|focusing|typing|pressing|capturing|clicking|double-?clicking|right-?clicking|scrolling|hovering|tapping|selecting"
 )
 _BASE = (
     r"open|launch|start|close|quit|play|search|look|find|locate|set|mute|unmute|turn|lock|shut|restart|sleep|take|show|switch|"
@@ -70,7 +70,7 @@ _BASE = (
     r"deactivate|enter|engage|resize|enlarge|shrink|return|put|change|update|configure|send|create|add|remove|delete|schedule|"
     r"run|check|scan|bring|dock|reposition|relocate|brighten|stop|pause|resume|minimi[sz]e|maximi[sz]e|focus|type|press|capture|"
     r"make|get|do\s+that|handle|take\s+care|speak|talk|silence|stay\s+(?:quiet|silent)|keep\s+(?:quiet|silent)|"
-    r"try|retry|be\s+(?:offline|quiet|silent)|sign\s+off|log\s+off"
+    r"try|retry|be\s+(?:offline|quiet|silent)|sign\s+off|log\s+off|click|double-?click|right-?click|scroll|hover|tap|select"
 )
 # Claimed state changes ("Text mode off, sir", "Voice back on", "Muted") — these are what a tool would have said.
 _STATE_CLAIMS = (
@@ -83,12 +83,21 @@ _DONE = (
     r"shown|switched|adjusted|increased|decreased|lowered|raised|powered|hidden|dimmed|folded|moved|enabled|disabled|activated|"
     r"deactivated|resized|enlarged|shrunk|returned|put|changed|updated|configured|sent|created|added|removed|deleted|scheduled|"
     r"run|checked|scanned|brought|docked|repositioned|relocated|brightened|stopped|paused|resumed|minimi[sz]ed|maximi[sz]ed|"
-    r"focused|typed|pressed|captured|copied|saved|noted|remembered|reminded"
+    r"focused|typed|pressed|captured|copied|saved|noted|remembered|reminded|clicked|double-?clicked|right-?clicked|scrolled|hovered|tapped|selected"
+)
+# "YouTube's open, sir." / "Spotify is up." — the confirmation he gives after open_app (and the shape of the example
+# in config/examples.yaml), said without having opened anything. Kept narrow, because much ordinary talk begins
+# "<something> is up / running": it must be the whole clause (punctuation follows), and not about "it", "what",
+# "everything", "all systems" and the like.
+_NOW_OPEN = (
+    r"(?!(?:it|that|this|what|who|there|here|everything|something|anything|nothing|all|time|life|he|she|we|you|i|things|systems?|not|no|none|nobody|much|"
+    r"my|your|our|his|her|their)\b)"
+    r"(?:the\s+)?[\w.&+-]+(?:\s+[\w.&+-]+){0,3}?(?:'s|\s+is|\s+are)\s+(?:now\s+)?(?:open|up|running|launched|closed|playing)(?:\s+now)?\s*[,.!]"
 )
 ACTION_OPENERS = re.compile(
     rf"^\W*{_PREAMBLE}(?:(?:{_ING})\b|(?:i(?:'ll|\s+will|\s+shall|\s+am\s+going\s+to|'m\s+going\s+to)|let\s+me|allow\s+me\s+to)\s+(?:{_BASE})\b|"
     rf"i(?:'ve|\s+have)\s+(?:just\s+|now\s+|already\s+)?(?:{_DONE})\b|"
-    rf"(?:{_STATE_CLAIMS})\b|"
+    rf"(?:{_STATE_CLAIMS})\b|{_NOW_OPEN}|"
     r"done\b|completed\b|finished\b|all\s+set\b|consider\s+it\s+done|are\s+you\s+(?:certain|sure)|shall\s+i\s+(?:proceed|go\s+ahead))",
     re.IGNORECASE,
 )
@@ -142,6 +151,17 @@ _NEEDS_CUE = {
     ),
     "type_text": re.compile(
         r"\b(?:type|typing|write|enter|input|dictate|spell|fill|paste|jot|note\s+down|reply|respond|answer|send|message|text|put)\b",
+        re.IGNORECASE,
+    ),
+    # The mouse, likewise: a click nobody asked for is the last thing wanted (it is asked about first anyway — the
+    # `confirm` tier — but he should not even ask).
+    "mouse_click": re.compile(
+        r"\b(?:click|double.?click|right.?click|tap|press|push|hit|select|choose|pick|open|close|mouse|pointer|cursor|hover|point|check|uncheck|tick|untick|toggle|"
+        r"go\s+to|switch\s+to|button|link|tab|menu|icon|field|box|option)\b",
+        re.IGNORECASE,
+    ),
+    "mouse_scroll": re.compile(
+        r"\b(?:scroll\w*|wheel|mouse|page\s+(?:up|down)|(?:go|move|further|keep\s+going)\s+(?:up|down)|(?:to\s+)?the\s+(?:very\s+)?(?:top|bottom|end|start|beginning))\b",
         re.IGNORECASE,
     ),
 }
@@ -344,7 +364,7 @@ class Agent:
             # Drop the oldest third in one go rather than one exchange per turn: every cut changes the start of the
             # history, so Ollama must re-read everything after it (~0.5 s). This way that happens once every few turns.
             self._cut(len(self.history) - keep * 2 // 3)
-        # The persona, 50 tool schemas and the examples already take ~6,000 of Ollama's `num_ctx` tokens, so a long chat
+        # The persona, 53 tool schemas and the examples already take ~7,200 of Ollama's `num_ctx` tokens, so a long chat
         # or a few bulky tool results can fill the rest before N exchanges are reached. If the prompt overflows, Ollama
         # silently drops the oldest messages on every single turn, which also defeats its prompt cache. So when the last
         # prompt (Ollama's own count) leaves no room for another exchange, drop the older half of the history at once.

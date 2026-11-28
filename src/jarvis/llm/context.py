@@ -32,12 +32,18 @@ def day_part(now: datetime | None = None) -> str:
 
 
 def active_window_title() -> str | None:
+    """The title of the window the user is working in. Not Jarvis' own HUD: a request typed into his text box makes
+    that the window in front, but "this window", "type …" and "click …" are about the one behind it."""
     try:
-        import pygetwindow as gw
+        import win32gui
 
-        w = gw.getActiveWindow()
-        title = w.title if w else None
-        return title.strip() if title else None
+        from jarvis.tools import windows
+
+        fg = win32gui.GetForegroundWindow()
+        if not fg:
+            return None
+        title = windows.active_window().title if windows.is_own_hud(fg) else win32gui.GetWindowText(fg)
+        return title.strip() or None
     except Exception:  # noqa: BLE001
         return None
 

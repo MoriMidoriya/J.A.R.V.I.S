@@ -62,7 +62,7 @@ class LLMCfg(BaseModel):
     max_tokens: int = 400
     request_timeout_s: float = 60
     ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_num_ctx: int = 12288  # ~6,100 tokens are persona + tool schemas + examples; see settings.yaml for the VRAM cost
+    ollama_num_ctx: int = 12288  # ~7,200 tokens are persona + tool schemas + examples; see settings.yaml for the VRAM cost
     ollama_keep_alive: str = "30m"
     max_tool_rounds: int = 6
     # Conversation lane (see llm/agent.py): a small local model cannot both call 50 tools reliably and chat like a
@@ -364,8 +364,9 @@ def describe_self(settings: Settings, model: str | None = None) -> str:
         lines.append(f"- Eyes: the {vision} vision model, used only when asked to look at the screen or at an image.")
     lines.append(
         "- Hands: about fifty tools that operate Windows — apps and windows, files, volume, brightness, media keys, power, "
-        "Wi-Fi and Bluetooth, clipboard, typing and key presses, screenshots, PowerShell (after confirmation), reminders "
-        "and timers, long-term memory, weather and the web."
+        "Wi-Fi and Bluetooth, clipboard, the keyboard and the mouse (typing, key presses and clicks on things named on "
+        "screen — each only after asking; scrolling freely), screenshots, PowerShell (after confirmation), reminders and "
+        "timers, long-term memory, weather and the web."
     )
     everything_local = local_brain and settings.stt.engine == "faster_whisper" and settings.tts.engine == "kokoro"
     lines.append(

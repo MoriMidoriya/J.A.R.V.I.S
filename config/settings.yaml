@@ -39,11 +39,12 @@ llm:
   # Ollama: if it is not running, Jarvis starts the server himself (`ollama serve`, no window) and stops it again when
   # he quits. An Ollama you started yourself is simply used and left alone.
   ollama_base_url: http://127.0.0.1:11434
-  # Context window. The persona, the 51 tool schemas and the examples take ~6,100 tokens before a word of conversation,
-  # so 8192 left only ~1,700 for the conversation itself. Measured 2026-11-27 (qwen3:8b resident in VRAM):
+  # Context window. The persona, the 53 tool schemas and the examples take ~7,200 tokens before a word of conversation
+  # (measured 2026-11-28; the tool schemas alone are ~5,800), which leaves ~4,300 for the conversation itself.
+  # Video memory with qwen3:8b resident (measured 2026-11-27):
   #   8192 → 6.16 GB    12288 → 6.75 GB    16384 → 7.33 GB     (+ Whisper and Kokoro ≈ 1.9 GB; the card has 12.2 GB)
   # If the conversation outgrows it anyway, the oldest half of the history is dropped (llm/agent.py `_trim`).
-  # Short of VRAM (a game running)? 8192 still works — he just remembers less of the conversation.
+  # Do not go below 10240: at 8192 the fixed part alone fills the window and he forgets each turn as it ends.
   ollama_num_ctx: 12288
   ollama_keep_alive: 30m           # keep the model loaded in VRAM between turns
   max_tool_rounds: 6

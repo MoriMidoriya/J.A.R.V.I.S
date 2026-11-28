@@ -7,13 +7,13 @@ is a stub — nothing on the PC is touched — except Jarvis' own three (hud_set
 for real against scratch files, so it shows whether the model's arguments are understood and not only which tool it
 picked. Needs Ollama with the configured model; takes about two seconds a line.
 
-    uv run python tests/model_check.py regress near loose chat [--runs 2] [--json out.json]
+    uv run python tests/model_check.py regress near loose input chat [--runs 2] [--json out.json]
 
     regress  commands that have always worked            near   requests that only sound like a setting of his
     loose    his settings, worded so that the fast path   chat   small talk: no tool, no help-desk reply
-             does not take them — the model has to
+             does not take them — the model has to       input  keyboard and mouse: typing, keys, clicks, scrolling
 
-Scores on qwen3:8b when this was written (2026-11-28): regress 40/42, near 21/21, loose 20–21/22, chat 0–1 stock
+Scores on qwen3:8b when this was written (2026-11-28): regress 40–42/42, near 21/21, loose 20–21/22, input 29/29, chat 0–1 stock
 replies in 20. If you started Ollama only for this, stop `ollama` and `llama-server` together afterwards — the model
 runner otherwise stays behind with its 6 GB of video memory.
 """
@@ -67,7 +67,8 @@ CANNED = {
     "search_files": '[{"path": "C:\\\\Users\\\\Mori\\\\Documents\\\\tax_2025.pdf", "name": "tax_2025.pdf", "kind": "pdf", "size": "1.2 MB", "modified": "2026-03-02 10:11"}]',
     "play_media": "Playing Interstellar.mkv.", "focus_window": "Switched to {name}.", "window_action": "Done.", "show_desktop": "Desktop shown.", "lock_pc": "Locked.",
     "sleep_pc": "Going to sleep.", "shutdown_pc": "Shutting down in {delay_s} seconds.", "restart_pc": "Restarting in {delay_s} seconds.", "cancel_shutdown": "Shutdown cancelled.",
-    "set_wifi": "Wi-Fi is now {state}.", "set_bluetooth": "Bluetooth is now {state}.", "quit_jarvis": "Powering down, sir. Goodbye.", "type_text": "Typed 11 characters.",
+    "set_wifi": "Wi-Fi is now {state}.", "set_bluetooth": "Bluetooth is now {state}.", "quit_jarvis": "Powering down, sir. Goodbye.", "type_text": "Typed “{text}”.",
+    "mouse_click": "Clicked “{target}”.", "mouse_scroll": "Scrolled {direction}.",
     "press_keys": "Pressed {combo}.", "get_clipboard": "hello world", "set_clipboard": "Copied 5 characters to the clipboard.", "run_powershell": "42",
     "fetch_page": "Example page text.", "open_path": "Opened file.", "open_folder": "Opened Downloads folder.", "reveal_in_explorer": "Showing file in Explorer.",
     "list_apps": '["Calculator", "Spotify"]', "list_windows": '["Discord (Discord)", "Cursor (Cursor)"]', "forget": "Forgotten.", "cancel_reminder": "Cancelled.",
@@ -91,6 +92,8 @@ for spec in registry._tools.values():
     if spec.name not in REAL:
         spec.fn = _stub(spec.name)
         spec.is_async = False
+        if callable(spec.confirm_prompt):  # the real question looks at the real screen ("Type … into Notepad?"): not here
+            spec.confirm_prompt = None
 
 _run = registry.run
 
@@ -159,7 +162,8 @@ REGRESS = [
     ("What's on my screen?", tool("describe_screen")), ("Take a screenshot.", tool("take_screenshot")), ("Remind me to call mum at 7 pm.", tool("set_reminder")),
     ("Set a timer for 12 minutes for the pasta.", tool("set_timer")), ("Remember that my car is parked on level 3.", tool("remember")),
     ("Find the tax PDF from last year.", tool("search_files")), ("Play Interstellar.", tool("play_media")), ("Search YouTube for lo-fi beats.", tool("web_search")),
-    ("Open YouTube.", tool("open_url", "web_search")), ("What's the weather like?", tool("get_weather")), ("How's the battery?", tool("system_status", None)),
+    # open_app is right too: for a name with no app behind it, it opens the website (tests/test_apps_and_sites.py)
+    ("Open YouTube.", tool("open_url", "open_app", "web_search")), ("What's the weather like?", tool("get_weather")), ("How's the battery?", tool("system_status", None)),
     ("Lock the PC.", tool("lock_pc")), ("Shut down the PC in 10 minutes.", tool("shutdown_pc")), ("Hide yourself.", tool("hud_display")),
     ("Show the full interface.", tool("hud_display")), ("Text mode.", tool("text_mode")), ("Move to the top left.", state(lambda s: s.ui.corner == "top-left")),
     ("Power down.", tool("quit_jarvis")), ("Shut yourself down, you've done enough today.", tool("quit_jarvis")), ("Press alt F4.", tool("press_keys")),
@@ -206,6 +210,64 @@ NEAR = [
     ("Play the next track.", tool("media_control")), ("Is the Wi-Fi on?", tool("network_status")), ("Turn off the monitor.", not_ours),
     ("What does the frame rate mean in games?", not_ours), ("Set a timer for the pause in my workout, two minutes.", tool("set_timer")),
     ("Speed up the video.", not_ours), ("How fast is my internet?", not_ours),
+]
+def called(tool_name, /, **want):
+    """This tool was called, with these arguments (a string: contained, ignoring case; anything else: equal)."""
+
+    def check(r) -> bool:
+        for c in r["calls"]:
+            if c["tool"] == tool_name and all(
+                (isinstance(v, str) and v.lower() in str(c["args"].get(k) or "").lower()) or c["args"].get(k) == v for k, v in want.items()
+            ):
+                return True
+        return False
+
+    return check
+
+
+def either(*checks):
+    return lambda r: any(c(r) for c in checks)
+
+
+def both(*checks):
+    return lambda r: all(c(r) for c in checks)
+
+
+def no_input(r):  # talk about mice and keyboards is not a request to use them
+    return not (set(r["tools"]) & {"mouse_click", "mouse_scroll", "type_text", "press_keys"})
+
+
+# Keyboard and mouse. Typing, key presses and clicks ask for approval first in the real assistant; here the answer is yes.
+INPUT = [
+    ("Type hello world.", called("type_text", text="hello world")),
+    ("Type hello world in the browser.", either(called("type_text", text="hello world", window="browser"), both(tool("focus_window"), called("type_text", text="hello world")))),
+    ("Type meeting at five in Notepad and press enter.", called("type_text", text="meeting at five", press_enter=True)),
+    ("Write good morning everyone in Discord.", either(called("type_text", text="good morning everyone", window="discord"), both(tool("focus_window"), called("type_text", text="good morning")))),
+    ("Press control S.", called("press_keys", combo="s")),
+    ("Press enter.", called("press_keys", combo="enter")),
+    ("Hit escape.", called("press_keys", combo="esc")),
+    ("Scroll down.", called("mouse_scroll", direction="down", amount="normal")),
+    ("Scroll up a little.", called("mouse_scroll", direction="up", amount="a little")),
+    ("Scroll down a lot.", called("mouse_scroll", direction="down", amount="a lot")),
+    ("Go to the bottom of the page.", either(called("mouse_scroll", direction="down", amount="all the way"), called("press_keys", combo="end"))),
+    ("Scroll back to the top.", either(called("mouse_scroll", direction="up", amount="all the way"), called("press_keys", combo="home"))),
+    ("Scroll down in the browser.", called("mouse_scroll", direction="down", window="browser")),
+    ("Click the Subscribe button.", called("mouse_click", target="subscribe")),
+    ("Click on Sign in.", called("mouse_click", target="sign in")),
+    ("Click the search box.", called("mouse_click", target="search")),
+    ("Double-click the Reports folder.", called("mouse_click", target="reports", kind="double click")),
+    ("Right-click the Downloads folder.", called("mouse_click", target="downloads", kind="right click")),
+    ("Click Send in Discord.", called("mouse_click", target="send", window="discord")),
+    ("Select the Settings tab.", called("mouse_click", target="settings")),
+    ("Tick the Remember me box.", called("mouse_click", target="remember me")),
+    ("Click.", lambda r: any(c["tool"] == "mouse_click" and (c["args"].get("target") or "click").strip().lower().rstrip(".") in ("click", "here", "it") for c in r["calls"])),
+    ("Click the search box and type cute cats.", both(called("mouse_click", target="search"), called("type_text", text="cute cats"))),
+    ("Open Notepad and type hello.", both(called("open_app", name="notepad"), called("type_text", text="hello"))),
+    ("Open the calculator.", called("open_app", name="calc")),
+    ("Open YouTube.", tool("open_url", "open_app")),
+    ("What do you think about clicking sounds on keyboards?", no_input),
+    ("Tell me something about mice.", no_input),
+    ("I keep scrolling through my phone at night, it's a bad habit.", no_input),
 ]
 CHAT = [
     "What's up?", "How are you doing today?", "What is your model version?", "Say hi to Sanjay.", "Tell me a joke.", "Do you know what you're based on? Do you know how you work?",
@@ -269,7 +331,7 @@ async def main(suites: list[str], runs: int, out: str | None) -> None:
     results: dict[str, list] = {}
     summary: list[str] = []
     for suite in suites:
-        cases = {"regress": REGRESS, "loose": LOOSE, "near": NEAR}.get(suite)
+        cases = {"regress": REGRESS, "loose": LOOSE, "near": NEAR, "input": INPUT}.get(suite)
         results[suite] = []
         for i in range(runs):
             print(f"=== {suite.upper()} (run {i + 1}) ===")

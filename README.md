@@ -14,12 +14,13 @@ Voice-first, local-first AI assistant for Windows with full PC control and an Ir
 | Brain | Ollama `qwen3:8b` locally by default; any Claude / GPT / Gemini / Groq model via API key |
 | Talks back | not only commands: ask him anything, argue about hot dogs, tell him about your day — he answers in character (dry, British, opinionated) instead of "How can I assist you?" |
 | Voice | Kokoro-82M, British male (`bm_george`), streamed sentence by sentence |
-| PC control (51 tools) | open/close/switch apps and windows, find & open files/folders/movies (Everything index), volume/mute/brightness, play-pause/skip, lock/sleep/shutdown/restart, Wi-Fi/Bluetooth, clipboard, type text & shortcuts, screenshots, PowerShell, open sites, web/YouTube search, system & network status |
+| PC control (53 tools) | open/close/switch apps and windows, find & open files/folders/movies (Everything index), volume/mute/brightness, play-pause/skip, lock/sleep/shutdown/restart, Wi-Fi/Bluetooth, clipboard, screenshots, PowerShell, open sites by name, web/YouTube search, system status with CPU and GPU temperatures, network status |
+| Keyboard and mouse | "type hello world in the browser", "press control S", "click the Subscribe button", "double-click …", "scroll down" — in the window in front or one you name. **He asks first**: "Type 'hello world' into Notepad?", "Click 'Subscribe' in Opera?" ([details](#keyboard-and-mouse)) |
 | Sees the screen | "what's on my screen?" / "read that error" → local vision model (qwen2.5vl) |
 | Remembers | "remember my car is on level 3" → persistent facts, injected into every conversation |
 | Reminders & timers | "remind me to call mum at 7 pm", "set a 12 minute timer for the pasta" → spoken when due, survive restarts |
 | Weather & web | Open-Meteo weather (no key), reads web pages aloud/summarises |
-| Safety | risky actions ask for spoken confirmation; PowerShell only behind confirmation + audit log; file access limited to allow-listed folders |
+| Safety | risky actions ask for spoken confirmation — and so does every use of the keyboard or the mouse (typing, key presses, clicks); PowerShell only behind confirmation + audit log; file access limited to allow-listed folders |
 | Follow-ups | after a reply you have 8 s to speak again without the wake word (so a conversation flows); speech he is unsure about in that window — other people, the TV — is ignored. Longer, shorter or off: "follow-up window 15 seconds", "stop listening for follow-ups" |
 | Everything by voice or text | every switch, effect, instrument, mode and setting of his own can be changed by saying it or typing it — "turn off the particles", "effects off", "hide the clock", "panel mode", "speak slower", "wait longer before answering", "start with Windows", "is auto-hide on?" — instantly, without the language model ([the list](#everything-by-voice-or-text)) |
 | HUD | transparent always-on-top arc reactor: concentric instrument rings whose bars lengthen with the spectrum of his voice (cyan idle/speaking, amber listening, racing rings while thinking); conversation unfolds beside it while he's engaged, then folds away; side instruments (audio, spectrum, system gauges, load history, hardware temperatures, clock, globe, latencies) in the bigger modes; tray icon tinted by state; three layout modes with an animated switch between them |
@@ -126,8 +127,11 @@ voice; white-blue thinking — pulses chase around the ring; red if the link dro
 - "Hey Jarvis, open Spotify" / "close Chrome" (asks first) / "open settings"
 - "Hey Jarvis, find the tax PDF from last year" → lists matches → "open the first one"
 - "Hey Jarvis, play Interstellar" → finds the biggest matching video and plays it
-- "Hey Jarvis, open YouTube" / "search for weather in Pune" / "what time is it" / "how's the battery"
+- "Hey Jarvis, open YouTube" / "open Gmail" (a website opens in the browser unless an app of that name is installed) /
+  "search for weather in Pune" / "what time is it" / "how's the battery" / "what are the CPU and GPU temperatures?"
 - "Hey Jarvis, volume to 40" / "mute" / "dim the screen" / "pause the music" / "switch to Discord" / "show the desktop"
+- "Hey Jarvis, type hello world" / "type good morning in Discord" / "press control S" / "click the Subscribe button" /
+  "scroll down" / "go to the bottom of the page" — he says what he is about to type, press or click and waits for your yes
 - "Hey Jarvis, what's on my screen?" / "take a screenshot" / "copy that to the clipboard"
 - "Hey Jarvis, remind me to call mum at 7 pm" / "set a timer for 12 minutes" / "what reminders do I have?"
 - "Hey Jarvis, remember that my passport is in the top drawer" / "where's my passport?"
@@ -176,11 +180,46 @@ text, offered to the model for loose wording, included in "what are your setting
 `uv run python tests/test_options.py` checks the list against 386 phrases — what must be understood, and what must be
 left alone ("turn off the wifi" is not his to switch).
 
+### Keyboard and mouse
+
+| Say or type | |
+|---|---|
+| "type hello world" · "type cute cats in the browser" · "write good morning in Discord and press enter" | typed as if on the keyboard, into the window in front or the one you name |
+| "press enter" · "press control S" · "hit escape" | a key or a shortcut |
+| "click the Subscribe button" · "click on Sign in" · "select the Settings tab" · "tick the Remember me box" · "double-click the Reports folder" · "right-click …" · "click" (where the pointer is) | the mouse, on something named on screen |
+| "scroll down" · "scroll up a little" · "go to the bottom of the page" · "back to the top" | the wheel, over the part of the window that scrolls |
+
+**With your approval.** Before he types, presses or clicks he says exactly what and where, and waits for your yes —
+by voice, or the Confirm / Cancel card on the HUD: *"Type 'hello world' into Notepad?"*, *"Press Control S in Word?"*,
+*"Click 'Subscribe' in Opera?"*. The question comes from what he actually found — the window that will get the keys,
+the button as it is labelled — and if he cannot find the thing he says so (and what he can see instead) rather than
+asking. "No", silence or "Hey Jarvis" cancels it. Scrolling and pointing at something change nothing and are not asked
+about. To let him act at once, delete `type_text`, `press_keys` and `mouse_click` from the `confirm:` list in
+`config/permissions.yaml` (deliberately not a voice command: it should not be switched off by something he overheard).
+
+**Where it goes.** The window you name ("in the browser" is whichever browser you used last; "in Notepad"), otherwise
+the one in front — never his own HUD: a command typed into his text box is meant for the window behind it. A named
+window is brought to the front first; nothing is typed or clicked unless that really happened, and nothing is
+clicked where something else covers the spot. If his own panel or full interface is in the way, it folds back into
+the corner first. The window his question names is the one that gets the keys or the click, whatever has come to the
+front while he waited for your answer — and if it has closed in the meantime, nothing happens.
+
+**What a click can find.** Anything the window names to assistive tools — buttons, links, tabs, fields, menu and list
+items; that is exact and covers ordinary Windows programs. Where a window names nothing (web pages in most browsers,
+games, canvas-drawn apps) he reads the text that is visibly written in it with Windows' built-in text recognition
+— on this machine, nothing leaves it — and clicks that; it takes about a second. What has neither a name nor a label
+(an icon on its own) he cannot find; say what is written next to it, or point at it yourself and say "click" — he
+clicks where the pointer was when you said it, even if you have moved it to press Confirm since. His own display he
+never clicks. Windows that run as administrator ignore him, as they ignore every ordinary program.
+
+`uv run python tests/input_check.py --browser` shows all of it for real — in a small test window of its own and on a
+local test page in your browser, with every approval question printed.
+
 How he tells a chat from a command: every request first goes to the model with the tools attached. If it calls a tool,
 it is a command. If it starts talking instead, that reply is dropped after its first words, the model is asked one
 multiple-choice question ("which tool does this — or none?") as a second opinion, and unless that names a lookup tool
 the same request is asked again with a cue that puts him in conversation mode. A small local model cannot chat and
-call 51 tools from one prompt; details and measurements in `src/jarvis/llm/agent.py`. The detour costs about half a
+call 53 tools from one prompt; details and measurements in `src/jarvis/llm/agent.py`. The detour costs about half a
 second before his first word.
 
 ## Configure
@@ -213,8 +252,10 @@ config/        settings.yaml, permissions.yaml, persona.md, examples.yaml
 src/jarvis/    app.py (boot), voice.py (state machine), options.py (everything switchable by voice / text),
                audio/, stt/, tts/, llm/, tools/, memory/,
                server/ (FastAPI + WebSocket hub), ui/ (PySide6 overlay window, backend launcher, shortcuts, autostart)
-tests/         test_options.py (phrase table), test_settings_by_voice.py (typed text through the real pipeline, no
-               audio, no model), model_check.py (scores with the real model) — none of them touches your settings
+tests/         fast, no screen or model: test_options.py (phrase table), test_settings_by_voice.py (typed text through
+               the real pipeline), test_apps_and_sites.py (which app or website a name means), test_inputs.py (which
+               button, which window, the approval step). By hand: input_check.py (real typing and clicking in a
+               test window), model_check.py (scores with the real model). None of them touches your settings
 hud/           Vite + TypeScript + Three.js HUD → hud/dist (built once; npm run dev for hot reload)
 assets/        jarvis.ico (Start Menu / Desktop / Startup shortcut icon, generated by ui/shortcuts.py)
 models/        wake-word ONNX + Everything SDK dll (downloaded, gitignored)

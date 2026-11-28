@@ -39,13 +39,16 @@ class ToolSpec:
     description: str
     params_model: type[BaseModel]
     summary: str | None = None  # format string for HUD chip, e.g. "Open {name}"
-    confirm_prompt: str | None = None  # format string, e.g. "Shut down the PC in {delay} seconds?"
+    # format string, e.g. "Shut down the PC in {delay} seconds?" — or a function of the call's arguments that works the
+    # question out ("Click 'Subscribe' in Opera?"), raises ToolError if there is nothing to ask about, or returns None
+    # when this particular call needs no permission (pointing at something)
+    confirm_prompt: str | Callable[..., str | None] | None = None
     is_async: bool = False
     speak_result: bool = False  # result is already user-facing prose: speak it verbatim, skip the follow-up LLM round
     _schema: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def schema(self) -> dict[str, Any]:
-        """OpenAI-style function schema. Static per tool, so built once (51 tools cost ~4 ms per LLM round otherwise)."""
+        """OpenAI-style function schema. Static per tool, so built once (some fifty tools cost ~4 ms per LLM round otherwise)."""
         if self._schema is None:
             s = self.params_model.model_json_schema()
             s.pop("title", None)
@@ -94,7 +97,7 @@ class ToolRegistry:
         *,
         name: str | None = None,
         summary: str | None = None,
-        confirm_prompt: str | None = None,
+        confirm_prompt: str | Callable[..., str | None] | None = None,
         speak_result: bool = False,
         extra_params: dict[str, tuple[Any, Any]] | None = None,
     ) -> Any:
@@ -151,7 +154,18 @@ class ToolRegistry:
         if tier == "dangerous" and not self.settings.tools.allow_shell:
             return self._finish(call_id, name, False, "This tool is disabled in settings.", f"{name}: disabled")
         if tier in ("confirm", "dangerous"):
-            accepted = await self._confirm(call_id, spec.render(spec.confirm_prompt, args) or f"{summary}?")
+            prompt: str | None
+            if callable(spec.confirm_prompt):
+                try:  # e.g. find the button first: if it is not there, say so instead of asking permission to click it
+                    prompt = await asyncio.to_thread(spec.confirm_prompt, **args)
+                except ToolError as e:
+                    return self._finish(call_id, name, False, f"Failed: {e}", summary)
+                except Exception as e:  # noqa: BLE001
+                    logger.exception("confirm prompt of {} crashed", name)
+                    return self._finish(call_id, name, False, f"Failed: {type(e).__name__}: {e}", summary)
+            else:
+                prompt = spec.render(spec.confirm_prompt, args) or f"{summary}?"
+            accepted = prompt is None or await self._confirm(call_id, prompt)
             if not accepted:
                 return self._finish(
                     call_id, name, False,
@@ -204,7 +218,7 @@ def build_spec(
     *,
     name: str | None = None,
     summary: str | None = None,
-    confirm_prompt: str | None = None,
+    confirm_prompt: str | Callable[..., str | None] | None = None,
     speak_result: bool = False,
     extra_params: dict[str, tuple[Any, Any]] | None = None,
 ) -> ToolSpec:

@@ -13,9 +13,10 @@ from typing import Annotated, Any
 import psutil
 from loguru import logger
 from pydantic import Field
-from rapidfuzz import fuzz, process
+from rapidfuzz import fuzz
 
 from jarvis.config import DATA_DIR
+from jarvis.tools import browser
 from jarvis.tools.registry import ToolError, tool
 
 INDEX_PATH = DATA_DIR / "apps_index.json"
@@ -70,6 +71,8 @@ ALIASES: dict[str, str] = {
     "vlc": "VLC media player",
     "obs": "OBS Studio",
     "snipping tool": "Snipping Tool",
+    "to do": "Microsoft To Do",
+    "todo": "Microsoft To Do",
 }
 
 DIRECT: dict[str, list[str]] = {
@@ -154,8 +157,59 @@ def _scan_start_apps() -> list[dict[str, str]]:
     return apps
 
 
+MATCH_MIN = 70.0  # below this nothing is launched
+_FILLER = {"the", "a", "an", "and", "for", "of", "with", "to", "app", "application", "program"}
+_NOT_THE_APP = {"uninstall", "help", "manual", "manuals", "documentation", "docs", "faq", "faqs", "readme", "website", "support", "notes"}
+
+
+def _norm(s: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s.lower()).split())
+
+
+def match_score(said: str, name: str) -> float:
+    """How well a spoken name fits an installed app's name, 0–100.
+
+    Deliberately not a general fuzzy score. The old one (rapidfuzz WRatio >= 60) rewards any shared run of letters, so
+    on this machine "Gmail" opened Honkai Star Rail (…r*ail*), "Reddit" a video *edit*or, "Netflix" the News app,
+    "Slack" and "Zoom" the Zoom *un*installer and "Telegram" Steam: 22 wrong launches in 122 spoken names. What counts:
+      - the same name, with or without its spaces ("one drive" / OneDrive, "whats app");
+      - every word said is a word of the name, or begins one, or is a longer piece of one ("honkai", "star rail",
+        "mongo", "torrent") — less a little for what the name says beyond that, and a lot for an app's uninstaller,
+        help or documentation, so "zoom" is Zoom and "7 zip" the file manager;
+      - a slip of the tongue or of the recogniser: a word or the whole name off by a letter or two ("discrod",
+        "calculater", "genshin impect").
+    """
+    q, n = _norm(said), _norm(name)
+    if not q or not n:
+        return 0.0
+    if q == n or q.replace(" ", "") == n.replace(" ", ""):
+        return 100.0
+    qw = [w for w in q.split() if w not in _FILLER] or q.split()
+    nw = n.split()
+    penalty = min(12, 3 * max(0, len(nw) - len(qw))) + (15 if any(w in _NOT_THE_APP for w in nw) and not any(w in _NOT_THE_APP for w in qw) else 0)
+
+    def hit(w: str) -> float:
+        best = 0.0
+        for word in nw:
+            if w == word:
+                return 100.0
+            if len(w) >= 4 and word.startswith(w):
+                best = max(best, 92.0)
+            elif len(w) >= 5 and w in word:
+                best = max(best, 86.0)
+            elif len(w) >= 4:
+                best = max(best, fuzz.ratio(w, word))
+        return best
+
+    hits = [hit(w) for w in qw]
+    words = min(hits) - penalty if min(hits) >= 85 else 0.0
+    whole = fuzz.ratio(q, n) if len(q.split()) == len(nw) else 0.0  # the same number of words: one of them misheard
+    joined = fuzz.ratio(q.replace(" ", ""), n.replace(" ", ""))  # "honkai starrail"
+    return max(words, whole if whole >= 85 else 0.0, joined - 1 if joined >= 90 else 0.0)
+
+
 def resolve_app(name: str) -> tuple[str, str, float] | None:
-    """Return (display_name, launch_target, score) or None."""
+    """Return (display_name, launch_target, score) for the installed app that answers to this name, or None."""
     q = name.strip().lower()
     if q in ALIASES:
         target = ALIASES[q]
@@ -163,16 +217,10 @@ def resolve_app(name: str) -> tuple[str, str, float] | None:
             return (q.title(), target, 100.0)
         q = target.lower()
     apps = [a for a in _load_index() if not _is_self(a["name"])]  # never a candidate: see open_app
-    names = [a["name"] for a in apps]
-    match = process.extractOne(q, names, scorer=fuzz.WRatio, processor=str.lower)
-    if not match:
+    if not apps:
         return None
-    best_name, score, idx = match
-    # Prefer exact/prefix matches when several apps share words (e.g. "Word" vs "WordPad").
-    for a in apps:
-        if a["name"].lower() == q:
-            return (a["name"], a["id"], 100.0)
-    return (best_name, apps[idx]["id"], float(score))
+    score, best = max(((match_score(q, a["name"]), a) for a in apps), key=lambda sa: (sa[0], -len(sa[1]["name"])))
+    return (best["name"], best["id"], score) if score >= MATCH_MIN else None
 
 
 def _launch(target: str) -> None:
@@ -192,12 +240,17 @@ def open_app(name: Annotated[str, Field(description="Application name as the use
     if _is_self(name):
         raise ToolError("That is you — J.A.R.V.I.S. is already running. Ask which application was meant.")
     r = resolve_app(name)
-    if r is None or r[2] < 60:
-        best = f" Closest match was '{r[0]}'." if r else ""
-        raise ToolError(f"No installed app matching '{name}'.{best}")
+    site = browser.site_for(name)
+    if site and not (r and (_norm(r[0]) + " ").startswith(_norm(name) + " ")):
+        # "Open YouTube" / "Gmail" / "Reddit": a website — unless an app of that very name is installed (Spotify,
+        # WhatsApp, Claude). The model sends these here as often as to open_url.
+        browser._open(site[1])
+        return f"Opened {site[0]} in the browser ({site[1]}) — there is no app of that name installed."
+    if r is None:
+        raise ToolError(f"No installed app matching '{name}'. If it is a website, open it with open_url.")
     display, target, score = r
     _launch(target)
-    note = "" if score >= 85 else f" (matched from '{name}')"
+    note = "" if score >= 90 else f" (matched from '{name}')"
     return f"Launched {display}{note}."
 
 

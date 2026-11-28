@@ -7,6 +7,7 @@ chrome" works even though Chrome's title is the page title.
 from __future__ import annotations
 
 import ctypes
+import time
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -16,13 +17,22 @@ import win32gui
 import win32process
 from loguru import logger
 from pydantic import Field
-from rapidfuzz import fuzz
 
+from jarvis.tools import apps
 from jarvis.tools.registry import ToolError, tool
 
 # Windows we never want to list/focus by accident.
 _IGNORED_TITLES = {"Program Manager", "Windows Input Experience", "Settings", "Click to Do"}
 _IGNORED_CLASSES = {"Progman", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow", "ApplicationFrameWindow_hidden"}
+OWN_TITLE = "J.A.R.V.I.S."  # the HUD window (ui/window.py)
+# "the browser" is whichever of these has a window open — the one used last
+BROWSERS = frozenset({"chrome", "msedge", "firefox", "opera", "opera_gx", "brave", "vivaldi", "arc", "chromium", "iexplore", "librewolf", "waterfox", "zen", "thorium"})
+_KINDS = {"browser": BROWSERS, "web browser": BROWSERS, "internet": BROWSERS}
+_APP_NAMES = {
+    "msedge": "Edge", "chrome": "Chrome", "firefox": "Firefox", "opera": "Opera", "opera_gx": "Opera", "brave": "Brave", "code": "VS Code", "explorer": "File Explorer",
+    "windowsterminal": "Terminal", "applicationframehost": "", "python": "", "pythonw": "", "javaw": "",
+}
+_CURRENT = {"current", "this", "this one", "active", "focused", "here", "the current window", "this window", "the active window", ""}
 
 
 @dataclass
@@ -70,22 +80,94 @@ def list_open_windows() -> list[Win]:
     return out
 
 
+def is_own_hud(hwnd: int) -> bool:
+    """Jarvis' own overlay window — never the target of typing or clicking."""
+    try:
+        return bool(hwnd) and win32gui.GetWindowText(hwnd) == OWN_TITLE and win32gui.GetClassName(hwnd).startswith("Qt")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _kept_on_top(hwnd: int) -> bool:
+    try:
+        return bool(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def active_window() -> Win:
+    """The window the user is working in: the one in front — or, if that is Jarvis' own HUD (a command typed into his
+    text box, a Confirm button just clicked), the one that was in front before it."""
+    wins = [w for w in list_open_windows() if not is_own_hud(w.hwnd)]  # top of the z-order first
+    if not wins:
+        raise ToolError("There is no window to work in.")
+    fg = win32gui.GetForegroundWindow()
+    hit = next((w for w in wins if w.hwnd == fg), None)
+    if hit is not None:
+        return hit
+    # His HUD is in front. The window used before it is the first ordinary one in the z-order: windows that are kept
+    # on top of everything (a mini player, a sticky note) come before it without having been used.
+    return next((w for w in wins if not w.minimized and not _kept_on_top(w.hwnd)), wins[0])
+
+
+def _is_its_title(said: str, w: Win) -> bool:
+    """Is this simply that window, by its title? The model likes to fill in "which window" with the active-window title
+    it was given as context — whole, or cut short where the context cut it."""
+    title = " ".join(w.title.lower().split())
+    said = " ".join(said.split()).rstrip(".… ")
+    return bool(said) and (said == title.rstrip(".… ") or (len(said) >= 12 and title.startswith(said)))
+
+
+def target_window(name: str | None) -> Win:
+    """The window a keyboard or mouse action is for: the one named, else the active one. Named as Jarvis himself it
+    is the active one too — his own HUD is never worked in."""
+    said = (name or "").strip().lower()
+    if said in _CURRENT or said.replace(".", "").replace(" ", "") == "jarvis":
+        return active_window()
+    active = active_window()
+    return active if _is_its_title(said, active) else find_window(name)
+
+
+def spoken_name(w: Win) -> str:
+    """What to call a window in a sentence: the app ("Notepad", "Opera"), or its title where the app says nothing."""
+    app = _APP_NAMES.get(w.process.lower(), w.process.replace("_", " ").title() if w.process != "?" else "")
+    return app or w.title[:40]
+
+
+def bring_to_front(w: Win) -> None:
+    """Make this the window that receives the keyboard — and be sure of it before anything is typed."""
+    if win32gui.GetForegroundWindow() == w.hwnd and not win32gui.IsIconic(w.hwnd):
+        return
+    _force_foreground(w.hwnd)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if win32gui.GetForegroundWindow() == w.hwnd:
+            return
+        time.sleep(0.05)
+    raise ToolError(f"I could not bring {spoken_name(w)} to the front, so I have not touched anything.")
+
+
 def find_window(name: str) -> Win:
-    wins = list_open_windows()
+    wins = [w for w in list_open_windows() if not is_own_hud(w.hwnd)]
     if not wins:
         raise ToolError("There are no open windows.")
-    q = name.lower().strip()
+    q = name.lower().strip().removeprefix("the ").removeprefix("my ").removesuffix(" window").strip()
+    if q in _KINDS:  # "the browser": no window is called that
+        hit = next((w for w in wins if w.process.lower() in _KINDS[q]), None)
+        if hit is None:
+            raise ToolError(f"No {q} window is open.")
+        return hit
+    # The same strict rule as for apps (apps.match_score): the words said must be in the window's title or be its
+    # program — a few shared letters are not a match ("zebra" used to land on whatever window scored 60 on a partial
+    # comparison). "vs code" and the like go through the app aliases.
+    names = {q, apps.ALIASES.get(q, q).lower()}
     best: tuple[float, Win] | None = None
-    for w in wins:
-        score = max(
-            fuzz.partial_ratio(q, w.title.lower()),
-            fuzz.ratio(q, w.process.lower()) + 5,  # process-name match is a strong signal ("chrome", "code")
-            fuzz.token_set_ratio(q, w.title.lower()),
-        )
+    for w in wins:  # top of the z-order first: of equally good windows, the one used last
+        score = max(max(apps.match_score(n, w.title), apps.match_score(n, w.process) + 3) for n in names)  # the program itself is the stronger sign
         if best is None or score > best[0]:
             best = (score, w)
     assert best is not None
-    if best[0] < 60:
+    if best[0] < apps.MATCH_MIN:
         raise ToolError(f"No window matches '{name}'. Open windows: " + "; ".join(w.label() for w in wins[:10]))
     return best[1]
 
@@ -133,14 +215,8 @@ def window_action(
     name: Annotated[str, Field(description="App or window title; 'current' or 'this' = the active window")] = "current",
 ) -> str:
     """Minimise, maximise, restore, snap (left/right half) or close a window."""
-    if name.lower() in {"current", "this", "active", "focused", ""}:
-        hwnd = win32gui.GetForegroundWindow()
-        if not hwnd:
-            raise ToolError("No active window.")
-        label = win32gui.GetWindowText(hwnd) or "the active window"
-    else:
-        w = find_window(name)
-        hwnd, label = w.hwnd, w.label()
+    w = target_window(name)  # 'current' = the one in front — but never Jarvis' own HUD
+    hwnd, label = w.hwnd, w.label()
 
     if action == "minimize":
         win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
