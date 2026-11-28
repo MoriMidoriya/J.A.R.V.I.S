@@ -24,6 +24,7 @@ import time
 import numpy as np
 from loguru import logger
 
+from jarvis import options
 from jarvis.audio.input import MicInput, rms_level
 from jarvis.audio.spectrum import BandAnalyzer
 from jarvis.audio.vad import SileroVAD, Utterance
@@ -82,8 +83,6 @@ class VoicePipeline:
         self._prompted = False  # already said "Yes, sir?" for this wake
         self._hot_window = False  # listening without a wake word, right after a reply
         self._confirm_fut: asyncio.Future[str] | None = None
-        self._wake_threshold = wake.threshold
-        self._wake_threshold_speaking = min(0.9, wake.threshold + 0.2)
         # HUD bar ring while listening: 24 bands per 80 ms mic frame (+6 dB: a room mic is quieter than Kokoro at full scale)
         self._mic_bands = BandAnalyzer(mic.sr, mic.frame, fmax=min(6000.0, mic.sr / 2 - 1), gain_db=6.0)
         self._announce_queue: list[str] = []  # reminders that came due while we were busy
@@ -94,6 +93,16 @@ class VoicePipeline:
         self.bus.on("ui.prefs", self._on_ui_prefs)
         if self.speaker.muted:
             logger.info("text-only mode: replies are shown on the HUD, not spoken")
+
+    # Read from the settings each time they are needed, not copied at start: "make the wake word more sensitive",
+    # "wait longer before answering" and "stop listening for follow-ups" (jarvis/options.py) take effect at once.
+    @property
+    def _wake_threshold(self) -> float:
+        return self.s.assistant.wake_threshold
+
+    @property
+    def _wake_threshold_speaking(self) -> float:
+        return min(0.9, self._wake_threshold + 0.2)  # his own voice must not wake him
 
     def _on_ui_prefs(self, ev) -> None:
         muted = bool(ev.prefs.get("text_only", self.speaker.muted))
@@ -131,7 +140,9 @@ class VoicePipeline:
                 await self._on_utterance(utt)
                 return
             await self._check_listen_timeouts()
-            # Saying the wake word again while we listen restarts the capture.
+            # Saying the wake word again while we listen restarts the capture. (Nothing is playing now, so the ordinary
+            # threshold applies — it used to stay at whatever the turn before had left, usually the stricter one.)
+            self.wake.threshold = self._wake_threshold
             if not self.vad.speaking and self.wake.detect(frame) is not None:
                 await self._on_wake(1.0)
             return
@@ -155,6 +166,7 @@ class VoicePipeline:
     async def _start_listening(self, first: bool, hot: bool = False, prompted: bool = False) -> None:
         self._drain_mic()
         pre = self.mic.preroll()
+        self.vad.silence_ms = self.s.audio.vad_silence_ms  # how long a pause ends the sentence
         self.vad.reset(preroll=pre[-int(16000 * PREROLL_S) :] if first and not prompted else None)
         self._listen_since = time.monotonic()
         self._awaiting_first = first
@@ -163,6 +175,14 @@ class VoicePipeline:
         await self.set_state(State.LISTENING)
         if hot:
             await self._flush_announcements()  # a reminder came due mid-turn: say it now rather than after the window
+
+    async def _after_reply(self) -> None:
+        """He has answered: listen on for a follow-up without the wake word — unless that is switched off
+        (`assistant.hot_window_seconds: 0`, "stop listening for follow-ups")."""
+        if self.s.assistant.hot_window_seconds > 0:
+            await self._start_listening(first=False, hot=True)
+        else:
+            await self._go_idle()
 
     def _drain_mic(self) -> None:
         """Drop frames captured while we were speaking/thinking so Jarvis never transcribes himself."""
@@ -244,6 +264,18 @@ class VoicePipeline:
             logger.info("fast-path intent: quit → quit_jarvis")
             self._run_turn(self._agent_turn(text, stt_ms, direct=("quit_jarvis", {})))
             return
+        # His own switches, modes and settings, asked for in plain words ("turn off the particles", "scanlines on",
+        # "back to the corner", "speak slower", "is auto-hide on?"): nothing for a language model to work out — run
+        # the tool directly.
+        setting = options.parse(text, self.s)
+        if setting is not None and setting.reply is not None:
+            logger.info("fast-path setting question: {!r}", text)
+            self._run_turn(self._fast_turn(intents.Intent("settings", setting.reply), stt_ms))
+            return
+        if setting is not None:
+            logger.info("fast-path setting: {} {}", setting.tool, setting.args)
+            self._run_turn(self._agent_turn(text, stt_ms, direct=(setting.tool, setting.args or {})))
+            return
         self._run_turn(self._agent_turn(text, stt_ms))
 
     # ---- entry points for the HUD / API (typed text, images, buttons) ---------------------------
@@ -296,7 +328,7 @@ class VoicePipeline:
         if intent.kind in ("stop", "thanks", "farewell"):
             await self._go_idle()  # these end the exchange: no follow-up window (say "Hey Jarvis" again)
         else:
-            await self._start_listening(first=False, hot=True)
+            await self._after_reply()
 
     async def _prompt_turn(self, text: str) -> None:
         await self.set_state(State.SPEAKING)
@@ -345,7 +377,7 @@ class VoicePipeline:
             self.speaker.cancel()
             await self.speaker.say(f"I'm afraid something went wrong on my end, {self.s.assistant.user_title}.")
         if not utter.cancelled:
-            await self._start_listening(first=False, hot=True)
+            await self._after_reply()
 
     # ---- announcements (reminders / timers) ------------------------------------------------------
     async def _on_reminder_due(self, ev) -> None:
@@ -369,7 +401,7 @@ class VoicePipeline:
         await self.bus.emit(AssistantFinal(text=text))
         await self.set_state(State.SPEAKING)
         await self.speaker.say(text)
-        await self._start_listening(first=False, hot=True)  # "thanks" / "snooze"… without the wake word
+        await self._after_reply()  # "thanks" / "snooze"… without the wake word
 
     async def _flush_announcements(self) -> bool:
         if not self._announce_queue:

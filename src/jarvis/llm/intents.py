@@ -18,7 +18,7 @@ import psutil
 from jarvis.config import Settings
 from jarvis.llm.context import day_part
 
-Kind = Literal["greeting", "stop", "thanks", "farewell", "wake_only", "incomplete", "quit"]
+Kind = Literal["greeting", "stop", "thanks", "farewell", "wake_only", "incomplete", "quit", "settings"]  # "settings": see jarvis/options.py
 
 
 @dataclass

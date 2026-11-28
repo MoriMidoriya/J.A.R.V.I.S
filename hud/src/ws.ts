@@ -6,6 +6,9 @@ export type JarvisState = "booting" | "idle" | "listening" | "thinking" | "speak
 export type Mode = "compact" | "panel" | "cinematic";
 export type Corner = "bottom-right" | "bottom-left" | "top-right" | "top-left";
 export type TileKind = "wave" | "spectrum" | "system" | "radar" | "clock" | "globe" | "load" | "hardware" | "pipeline";
+/** Optional visual effects, each with its own switch (config.py FX). */
+export type FxKind = "depth" | "energy" | "frame" | "landing" | "details";
+export const FX: FxKind[] = ["depth", "energy", "frame", "landing", "details"];
 
 /** User preferences (mirrors UICfg's UI_PREF_KEYS in config.py; persisted by the backend in data/ui.json). */
 export type UiPrefs = {
@@ -18,12 +21,13 @@ export type UiPrefs = {
   auto_hide: boolean;
   widgets: boolean;
   tiles: Record<TileKind, boolean>;
+  fx: Record<FxKind, boolean>;
   cinematic_dim: number;
   scanlines: boolean;
   text_only: boolean; // Jarvis shows his replies instead of speaking them (he still listens)
 };
 
-export type UiCommand = { type: "ui.command"; action: "show" | "hide" | "mode" | "shutdown"; mode: Mode | null };
+export type UiCommand = { type: "ui.command"; action: "show" | "hide" | "mode" | "shutdown" | "settings" | "close_settings" | "clear"; mode: Mode | null };
 
 /** Every 2 s (jarvis/sysstats.py). null / empty = the machine cannot report it; older backends omit the newer fields. */
 export type SystemStats = {
@@ -87,7 +91,7 @@ export type ClientMessage =
   | { type: "wake" }
   | { type: "interrupt" }
   | { type: "client"; kind: "window" | "browser" }
-  | { type: "ui.prefs"; prefs: Partial<Omit<UiPrefs, "tiles">> & { tiles?: Partial<Record<TileKind, boolean>> } };
+  | { type: "ui.prefs"; prefs: Partial<Omit<UiPrefs, "tiles" | "fx">> & { tiles?: Partial<Record<TileKind, boolean>>; fx?: Partial<Record<FxKind, boolean>> } };
 
 type Handler = (ev: ServerEvent) => void;
 

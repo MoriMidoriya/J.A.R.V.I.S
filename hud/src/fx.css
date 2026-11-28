@@ -1,0 +1,145 @@
+/* Screen-side visual effects (fx.ts). Every look here hangs off a switch class that main.ts puts on <body> from the
+   user's settings — fx-frame, fx-landing, fx-details — so switching one off removes it completely.
+   Rules that must beat `#hud > *` in style.css are written with that prefix. */
+
+/* ======================================================================================
+   FRAME — full interface only: bezel, hex grid, flanking arcs, scan band, wiring */
+#frame { position: fixed; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.5s ease; overflow: hidden; }
+body.cinematic.fx-frame #frame { opacity: 1; }
+body.leaving #frame, body.away #frame { opacity: 0; transition-duration: 0.18s; }
+/* Start-up rehearsal (fx.ts warm()): for the first moments after load the frame is drawn at 1 % with all its
+   animations running, and the wiring and the shockwave play once just as faintly — whatever the browser has to set up
+   the first time it draws these is set up then, not in the middle of the first switch to the full interface. */
+#frame.warm { opacity: 0.01 !important; transition: none; }
+#hud > #fx-wires.warm { opacity: 0.01 !important; transition: none; }
+
+#frame-bezel { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+#frame-bezel .bracket { fill: none; stroke: rgba(var(--accent-rgb), 0.85); stroke-width: 2; }
+#frame-bezel .bracket.thin { stroke: rgba(var(--accent-rgb), 0.45); stroke-width: 1; }
+#frame-bezel .notch { fill: rgba(var(--accent-rgb), 0.85); }
+#frame-bezel .ruler { fill: none; stroke: rgba(var(--accent-rgb), 0.3); stroke-width: 1; }
+
+/* honeycomb in a ring round the reactor: nothing behind the reactor itself, fading out towards the screen edges.
+   Its colour is fixed (it does not follow the state colour): recolouring a screen-sized masked layer on every state
+   change would cost a full repaint each time. */
+#frame-hex {
+  position: absolute; inset: 0; opacity: 0.075; background-repeat: repeat;
+  -webkit-mask-image: radial-gradient(circle at var(--rx, 50%) var(--ry, 40%), transparent calc(var(--rr, 240px) * 1.1), #000 calc(var(--rr, 240px) * 1.5), #000 calc(var(--rr, 240px) * 1.95), transparent calc(var(--rr, 240px) * 3));
+  mask-image: radial-gradient(circle at var(--rx, 50%) var(--ry, 40%), transparent calc(var(--rr, 240px) * 1.1), #000 calc(var(--rr, 240px) * 1.5), #000 calc(var(--rr, 240px) * 1.95), transparent calc(var(--rr, 240px) * 3));
+}
+#frame-hexlit { position: absolute; inset: 0; }
+#frame-hexlit i { position: absolute; clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%); background: rgba(var(--accent-rgb), 0.55); opacity: 0; }
+/* (the frame's animations only run while it is `live`: fx.ts sets that once the reactor has landed, so nothing new
+   starts while it is in flight) */
+#frame:is(.live, .warm) #frame-hexlit i { animation: hexglow 8s ease-in-out infinite; }
+@keyframes hexglow { 0%, 72%, 100% { opacity: 0; } 80% { opacity: 0.3; } 86% { opacity: 0.1; } 91% { opacity: 0.24; } }
+
+/* a soft band of light drifts down the screen every eleven seconds */
+#frame-sweep {
+  position: absolute; left: 0; right: 0; top: 0; height: 170px; transform: translateY(-170px);
+  background: linear-gradient(to bottom, transparent, rgba(var(--accent-rgb), 0.045) 42%, rgba(var(--accent-rgb), 0.1) 50%, rgba(var(--accent-rgb), 0.045) 58%, transparent);
+}
+#frame:is(.live, .warm) #frame-sweep { animation: sweep 11s linear infinite; }
+@keyframes sweep { 0% { transform: translateY(-170px); } 58%, 100% { transform: translateY(100vh); } }
+
+/* the instrument arcs either side of the reactor sway a few degrees */
+#frame-arcs { position: absolute; left: var(--rx, 50%); top: var(--ry, 40%); transform: translate(-50%, -50%); }
+#frame:is(.live, .warm) #frame-arcs { animation: sway 17s ease-in-out infinite alternate; }
+@keyframes sway { from { transform: translate(-50%, -50%) rotate(-3.5deg); } to { transform: translate(-50%, -50%) rotate(3.5deg); } }
+#frame-arcs svg { display: block; width: 100%; height: 100%; overflow: visible; }
+#frame-arcs .fine { fill: none; stroke: rgba(var(--accent-rgb), 0.4); stroke-width: 1; }
+#frame-arcs .heavy { fill: none; stroke: rgba(var(--accent-rgb), 0.8); stroke-width: 2.5; }
+#frame-arcs .tri { fill: rgba(var(--accent-rgb), 0.9); }
+
+/* markers on the four rulers that follow the mouse */
+.frame-mark {
+  position: absolute; left: 0; top: 0; width: 0; height: 0; margin-top: -4px; transform-origin: 0 4px;
+  border-left: 7px solid rgba(var(--accent-rgb), 0.9); border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+  opacity: 0; transition: opacity 0.4s ease; will-change: transform;
+}
+#frame.tracking .frame-mark { opacity: 1; }
+
+/* wiring from the reactor to the instruments (an SVG over the HUD; fx.ts lays it out and animates it) */
+#hud > #fx-wires { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; opacity: 0; transition: opacity 0.45s ease; }
+#hud > #fx-wires.live { opacity: 1; }
+body.leaving #hud > #fx-wires, body.away #hud > #fx-wires, body.compact #hud > #fx-wires { opacity: 0; transition-duration: 0.15s; }
+#fx-wires .wire { fill: none; stroke: rgba(var(--accent-rgb), 0.4); stroke-width: 1; }
+#fx-wires .node { fill: rgba(var(--accent-rgb), 0.9); }
+#fx-wires .outline { fill: none; stroke: rgba(var(--accent-rgb), 1); stroke-width: 1.5; }
+#fx-wires .pulse { fill: none; stroke: rgba(255, 255, 255, 0.95); stroke-width: 2; stroke-linecap: round; }
+
+/* ======================================================================================
+   LANDING — the shockwave: one small ring texture that the compositor scales up (will-change keeps it from being
+   re-rasterised at its final, screen-filling size) */
+#hud > #fx-shock {
+  position: absolute; width: 512px; height: 512px; border-radius: 50%; pointer-events: none; opacity: 0; will-change: transform, opacity;
+  background: radial-gradient(circle closest-side, transparent 0, transparent 78%, rgba(var(--accent-rgb), 0.1) 88%, rgba(var(--accent-rgb), 0.5) 96%, rgba(255, 255, 255, 0.9) 98%, rgba(var(--accent-rgb), 0.4) 99%, transparent 100%);
+}
+
+/* ======================================================================================
+   DETAILS — small touches */
+/* a glint crosses each instrument now and then */
+.tile > .sheen { display: none; position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+body.fx-details .tile > .sheen { display: block; }
+.tile > .sheen::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 44%; transform: translateX(-130%) skewX(-18deg);
+  background: linear-gradient(to right, transparent, rgba(var(--accent-rgb), 0.09) 42%, rgba(255, 255, 255, 0.1) 50%, rgba(var(--accent-rgb), 0.09) 58%, transparent);
+  animation: glint 14s ease-in-out infinite;
+}
+#t-radar > .sheen::before, #t-spectrum > .sheen::before { animation-delay: -3.5s; }
+#t-clock > .sheen::before, #t-globe > .sheen::before { animation-delay: -7s; }
+#t-load > .sheen::before, #t-hardware > .sheen::before { animation-delay: -10.5s; }
+@keyframes glint { 0%, 80% { transform: translateX(-130%) skewX(-18deg); } 100% { transform: translateX(360%) skewX(-18deg); } }
+
+/* the name in the header catches the light */
+body.fx-details .brand {
+  background: linear-gradient(100deg, var(--accent) 0, var(--accent) 42%, #fff 50%, var(--accent) 58%, var(--accent) 100%) 100% 0 / 320% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: brand 10s linear infinite;
+}
+@keyframes brand { 0%, 72% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+
+/* a ring spins round the status dot while he is listening or thinking */
+body.fx-details #state-dot { position: relative; }
+body.fx-details #state-dot::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 1px solid transparent; border-top-color: var(--accent); border-right-color: var(--accent); opacity: 0; transition: opacity 0.3s; }
+body.fx-details[data-state="thinking"] #state-dot::after, body.fx-details[data-state="listening"] #state-dot::after, body.fx-details[data-state="confirming"] #state-dot::after { opacity: 0.9; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* conversation: a new line is drawn in from its side instead of just rising */
+body.fx-details .msg { animation: msgin 0.42s cubic-bezier(0.2, 0.8, 0.2, 1); }
+body.fx-details .msg.user, body.fx-details.compact:is(.corner-bottom-right, .corner-top-right) .msg { animation-name: msgin-r; }
+body.fx-details.compact:is(.corner-bottom-left, .corner-top-left) .msg.user { animation-name: msgin; }
+@keyframes msgin { from { opacity: 0; clip-path: inset(0 100% 0 0); transform: translateX(-8px); } to { opacity: 1; clip-path: inset(0 -2% 0 0); transform: none; } }
+@keyframes msgin-r { from { opacity: 0; clip-path: inset(0 0 0 100%); transform: translateX(8px); } to { opacity: 1; clip-path: inset(0 0 0 -2%); transform: none; } }
+
+/* tool chips: light runs through one that is working; one that finishes flashes */
+body.fx-details .chip.running {
+  background: linear-gradient(100deg, rgba(3, 12, 20, 0.5) 38%, rgba(var(--accent-rgb), 0.3) 50%, rgba(3, 12, 20, 0.5) 62%) 100% 0 / 260% 100%;
+  animation: rise 0.2s ease-out, chiprun 1.1s linear infinite;
+}
+@keyframes chiprun { from { background-position: 100% 0; } to { background-position: -60% 0; } }
+body.fx-details .chip.ok { animation: chipok 0.6s ease-out; }
+body.fx-details .chip.err { animation: chiperr 0.45s ease-out; }
+@keyframes chipok { 0% { box-shadow: 0 0 0 0 rgba(120, 255, 170, 0.7); background-color: rgba(120, 255, 170, 0.3); } 100% { box-shadow: 0 0 0 9px rgba(120, 255, 170, 0); } }
+@keyframes chiperr { 0%, 40%, 80% { transform: translateX(-3px); } 20%, 60% { transform: translateX(3px); } 100% { transform: none; } }
+
+/* the input line grows brackets when it has the focus */
+body.fx-details #input-form { position: relative; }
+body.fx-details #input-form::before, body.fx-details #input-form::after { content: ""; position: absolute; bottom: -1px; width: 0; height: 8px; border-bottom: 2px solid var(--accent); opacity: 0; transition: width 0.25s ease, opacity 0.25s ease; pointer-events: none; }
+body.fx-details #input-form::before { left: 0; border-left: 2px solid var(--accent); }
+body.fx-details #input-form::after { right: 0; border-right: 2px solid var(--accent); }
+body.fx-details #input-form:focus-within::before, body.fx-details #input-form:focus-within::after { width: 20px; opacity: 1; }
+
+/* the confirmation card breathes */
+body.fx-details #confirm { animation: rise 0.25s ease-out, confirm 1.6s ease-in-out infinite; }
+@keyframes confirm { 50% { box-shadow: 0 0 34px rgba(255, 182, 72, 0.42); } }
+
+/* losing the link: the reactor glitches for a moment */
+body.fx-details[data-state="error"] #scene { animation: glitch 0.5s steps(1) 2; }
+@keyframes glitch {
+  0%, 100% { transform: translate(-50%, -50%); }
+  20% { transform: translate(calc(-50% + 7px), -50%) skewX(5deg); }
+  40% { transform: translate(calc(-50% - 6px), calc(-50% + 2px)) skewX(-4deg); }
+  60% { transform: translate(calc(-50% + 3px), calc(-50% - 2px)); }
+  80% { transform: translate(calc(-50% - 2px), -50%) skewX(2deg); }
+}

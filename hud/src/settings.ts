@@ -2,9 +2,9 @@
  *  are otherwise only on the tray (hide, modes, shut down). Values apply immediately and are sent to the backend,
  *  which validates, persists them in data/ui.json and broadcasts them to every HUD. */
 
-import type { Corner, TileKind, UiPrefs } from "./ws";
+import type { Corner, FxKind, TileKind, UiPrefs } from "./ws";
 
-export type PrefPatch = Partial<Omit<UiPrefs, "tiles">> & { tiles?: Partial<Record<TileKind, boolean>> };
+export type PrefPatch = Partial<Omit<UiPrefs, "tiles" | "fx">> & { tiles?: Partial<Record<TileKind, boolean>>; fx?: Partial<Record<FxKind, boolean>> };
 export type Action = "hide" | "compact" | "panel" | "cinematic" | "shutdown";
 
 export type SettingsHost = {
@@ -26,6 +26,13 @@ const TILE_LABEL: Record<TileKind, string> = {
   hardware: "Hardware & temperatures",
   pipeline: "Pipeline latencies",
 };
+const FX_LABEL: [FxKind, string, string][] = [
+  ["depth", "3D reactor", "rings at different depths that tilt as he listens, thinks and speaks"],
+  ["energy", "Energy", "particles into the core while he thinks; arcs and ripples with his voice"],
+  ["frame", "Screen frame", "full interface: brackets, rulers, hex grid, wiring to the instruments"],
+  ["landing", "Landing effect", "a shockwave when the reactor lands; instruments traced in by lines"],
+  ["details", "Details", "decoding text, sheen on the instruments, animated chips"],
+];
 const CORNERS: Corner[] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -155,6 +162,10 @@ export function initSettings(root: HTMLElement, host: SettingsHost) {
   slider(fi, "Desktop dim (cinematic)", 0, 90, 5, (p) => Math.round(p.cinematic_dim * 100), (v) => ({ cinematic_dim: v / 100 }), (v) => `${v} %`);
   toggle(fi, "Scanlines (cinematic)", (p) => p.scanlines, (v) => ({ scanlines: v }));
 
+  // ---- effects --------------------------------------------------------------------------------
+  const fxs = section("EFFECTS", "Each look on its own switch — turn one off and it is gone at once. By voice: “turn off the particles”, “effects off”.");
+  for (const [k, label, hint] of FX_LABEL) toggle(fxs, label, (p) => p.fx?.[k] !== false, (v) => ({ fx: { [k]: v } }), hint);
+
   // ---- actions --------------------------------------------------------------------------------
   const ac = section("ACTIONS");
   const btns = el("div", "s-actions");
@@ -207,6 +218,9 @@ export function initSettings(root: HTMLElement, host: SettingsHost) {
     ["“text mode” · “speak again”", "text-only mode on / off"],
     ["“move to the top left”", "any setting above, by voice — also “bigger”,"],
     ["“hide the clock”", "“dimmer”, “auto-hide on”, “what are your settings?”"],
+    ["“turn off the particles”", "any effect or instrument by name; “effects off” for all"],
+    ["“speak slower”", "also “wait longer before answering”, “stop listening for follow-ups”"],
+    ["“open your settings”", "this drawer by voice; “new conversation” for a clean slate"],
     ["“power down”", "shut down Jarvis (asks first)"],
   ];
   for (const [k, v] of pairs) {

@@ -18,11 +18,12 @@ import time
 
 from loguru import logger
 
+from jarvis import options
 from jarvis.audio.input import MicInput
 from jarvis.audio.vad import SileroVAD
 from jarvis.audio.wakeword import WakeWord
 from jarvis.config import Settings, get_settings
-from jarvis.events import EventBus, Notice, State, StateChanged
+from jarvis.events import EventBus, Notice, State, StateChanged, UiCommand
 from jarvis.llm import ollama
 from jarvis.llm.agent import Agent
 from jarvis.llm.context import day_part
@@ -66,6 +67,7 @@ class JarvisApp:
             set_prefs=self.hub.set_prefs,
             current_prefs=lambda: self.s.ui,
         )
+        options.on_change("new_conversation", self._new_conversation)  # "forget this conversation" (jarvis/options.py)
         self.reminders = ReminderService(self.bus)
         self.llm_ready = asyncio.Event()
 
@@ -88,6 +90,9 @@ class JarvisApp:
         vad_f = loop.run_in_executor(None, lambda: SileroVAD(self.s.audio.vad_threshold, self.s.audio.vad_silence_ms, max_utterance_s=self.s.audio.max_utterance_s))
         tts, stt, wake, vad = await asyncio.gather(tts_f, stt_f, wake_f, vad_f)
 
+        # "speak slower", "change your voice to Lewis" (jarvis/options.py): the engine keeps its own copy of both.
+        options.on_change("speech_speed", lambda v: setattr(tts, "speed", float(v)))
+        options.on_change("voice", lambda v: asyncio.to_thread(self._use_voice, tts, v))
         speaker = Speaker(tts, self.bus, loop, output_device=self.s.audio.output_device)
         mic = MicInput(loop, sample_rate=self.s.audio.sample_rate, frame_ms=self.s.audio.frame_ms, device=self.s.audio.input_device)
         self.pipeline = VoicePipeline(self.s, self.bus, self.agent, stt, speaker, mic, wake, vad, llm_ready=self.llm_ready)
@@ -107,6 +112,24 @@ class JarvisApp:
         tts = make_tts(self.s)
         tts.warmup()
         return tts
+
+    async def _new_conversation(self, _value: object = None) -> None:
+        """A clean slate: he forgets the conversation so far (not what he was asked to remember) and every HUD empties
+        its transcript — also for one that connects later."""
+        self.agent.reset()
+        self.hub.history.clear()
+        await self.bus.emit(UiCommand(action="clear"))
+
+    @staticmethod
+    def _use_voice(tts, voice: str) -> None:
+        use = getattr(tts, "use_voice", None)
+        if use is None:
+            raise options.OptionError("this voice engine has no other voices to switch to")
+        try:
+            use(voice)
+        except Exception as e:  # noqa: BLE001 — not downloaded and no network, a bad file …
+            logger.warning("could not load voice {}: {}", voice, e)
+            raise options.OptionError("I couldn't load that voice — a new one has to be downloaded once, and that needs the internet") from None
 
     def _load_stt(self):
         stt = make_stt(self.s)

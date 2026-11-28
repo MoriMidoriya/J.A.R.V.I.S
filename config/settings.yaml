@@ -1,11 +1,18 @@
 # J.A.R.V.I.S. settings. Any value can be overridden via env var JARVIS__SECTION__KEY (see .env.example).
+#
+# These are the defaults. Whatever you change while he runs — by voice, by typed text or in the HUD's settings drawer —
+# is remembered and wins over this file at the next start: the HUD preferences (the `ui:` block) in data/ui.json, and
+# the lines marked [voice] below in data/settings.json. Delete those files to come back to what is written here.
+# The complete list of what can be said is in the README ("Everything by voice or text"); it is built from
+# src/jarvis/options.py.
 
 assistant:
   user_title: sir
   user_name: Mori
   wake_word: hey_jarvis          # openWakeWord pre-trained model name, or path to a custom .onnx
-  wake_threshold: 0.5
-  hot_window_seconds: 8          # after Jarvis replies, listen for follow-ups without the wake word
+  wake_threshold: 0.5            # [voice] "make the wake word more sensitive" lowers it, "less sensitive" raises it
+  hot_window_seconds: 8          # [voice] after Jarvis replies, listen for follow-ups without the wake word (0 = off):
+                                 # "follow-up window 15 seconds", "stop listening for follow-ups"
   hot_window_min_confidence: 0.5 # follow-ups (no wake word) the speech recogniser is less sure of than this are ignored:
                                  # other people talking, the TV, half a sentence. 0 = answer everything he hears.
   language: en
@@ -25,7 +32,7 @@ llm:
   # tool calls from 33/34 to 11/34). So a turn that needs no tool is answered by a second, conversational pass (+~0.25 s).
   #   auto = on for local (ollama/…) models, off for cloud models | on | off (the old single-pass behaviour)
   # Tone lives in config/persona.md; the example exchanges he imitates are in config/examples.yaml.
-  chat_lane: auto
+  chat_lane: auto                # [voice] "turn off casual mode" → off, "casual mode on" → auto
   temperature: 0.6
   max_tokens: 400
   request_timeout_s: 60
@@ -57,8 +64,9 @@ stt:
 
 tts:
   engine: kokoro                 # kokoro | elevenlabs | openai
-  voice: bm_george               # kokoro voices: bm_george, bm_lewis, bm_daniel, bm_fable, bf_emma ...
-  speed: 1.0
+  voice: bm_george               # [voice] kokoro voices: bm_george, bm_lewis, bm_daniel, bm_fable, bf_emma, bf_isabella,
+                                 # bf_alice, bf_lily — "change your voice to Lewis" (a new one is downloaded once)
+  speed: 1.0                     # [voice] 0.7-1.5 — "speak slower", "speak faster", "speech speed 1.2", "speak normally"
 
 audio:
   input_device: null             # null = system default; or device index/name from `jarvis doctor`
@@ -66,7 +74,8 @@ audio:
   sample_rate: 16000
   frame_ms: 80
   vad_threshold: 0.5
-  vad_silence_ms: 600
+  vad_silence_ms: 600            # [voice] how long a pause ends your sentence — "wait longer before answering",
+                                 # "you keep cutting me off", "respond faster" (300-2500)
   max_utterance_s: 15
 
 ui:
@@ -75,7 +84,8 @@ ui:
   port: 8765
   hotkey_text_input: <ctrl>+<shift>+j
   hotkey_toggle_hud: <ctrl>+<shift>+h
-  # Start at sign-in: `uv run jarvis autostart on|off|status` (a shortcut in the Startup folder, not a setting here).
+  # Start at sign-in: "start with Windows" / "turn off autostart", or `uv run jarvis autostart on|off|status` (a shortcut
+  # in the Startup folder, not a setting here).
   # HUD preferences. These are the defaults; whatever you change in the HUD's own settings drawer (⚙ in panel/cinematic,
   # or tray → Settings…) is saved to data/ui.json and overrides the values here.
   # Compact-mode attention behaviour: the reactor rests dimmed; "Hey Jarvis" brings it to full brightness and unfolds the
@@ -98,12 +108,18 @@ ui:
     load: true                   # LOAD: CPU / MEM / GPU over the last minutes + per-core bars
     hardware: true               # HARDWARE: GPU and CPU temperature, GPU power, drives, uptime
     pipeline: true               # last turn's latencies
+  fx:                            # optional visual effects (settings drawer → EFFECTS, or "turn off the particles", "effects off")
+    depth: true                  # the reactor's rings sit at different depths and tilt in 3D
+    energy: true                 # particles into the core while he thinks; arcs and ripples with his voice
+    frame: true                  # full interface: screen frame, hex grid, wiring from the reactor to the instruments
+    landing: true                # mode switch: a shockwave when the reactor lands, instruments traced in by lines
+    details: true                # small touches: decoding text, sheen on instruments, animated chips
   cinematic_dim: 0.45            # 0-0.9 how much cinematic mode darkens the desktop behind it
   scanlines: true                # cinematic scanline overlay
   text_only: false               # true = Jarvis never speaks; replies/confirmations/reminders show on the HUD only (he still
                                  # listens). Toggle: drawer, header speaker icon, tray, or "text mode" / "speak again" by voice.
-  # Every preference above can also be changed by voice ("move to the top left", "bigger", "hide the clock", "auto-hide on",
-  # "what are your settings?") — the hud_settings tool goes through the same validated path as the drawer.
+  # Every preference above can also be changed by voice or typed text ("move to the top left", "bigger", "hide the clock",
+  # "auto-hide on", "effects off", "what are your settings?") — through the same validated path as the drawer.
 
 tools:
   everything_path: C:\Program Files\Everything\Everything.exe

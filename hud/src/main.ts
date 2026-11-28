@@ -3,12 +3,13 @@
  *  the user's preferences, drives the animated mode switches and talks to the Qt shell through `bridge`. */
 
 import { bridge } from "./bridge";
+import { decode, initFx, landed, layout as layoutFx, trace } from "./fx";
 import { watchFrames } from "./perf";
 import { ReactorScene } from "./scene";
 import { initSettings, type Action, type PrefPatch } from "./settings";
 import { busy, relayout } from "./transitions";
 import { Instruments } from "./widgets";
-import { JarvisSocket, type Corner, type JarvisState, type Mode, type ServerEvent, type TileKind, type UiCommand, type UiPrefs } from "./ws";
+import { FX, JarvisSocket, type Corner, type JarvisState, type Mode, type ServerEvent, type TileKind, type UiCommand, type UiPrefs } from "./ws";
 
 const $ = <T extends HTMLElement>(sel: string): T => document.querySelector(sel) as T;
 
@@ -50,6 +51,7 @@ const el = {
   input: $<HTMLInputElement>("#input"),
   metrics: $("#metrics"),
   hud: $("#hud"),
+  scene: $("#scene"),
   dropHint: $("#drop-hint"),
   imagePreview: $("#image-preview"),
   imageClear: $<HTMLButtonElement>("#image-clear"),
@@ -84,15 +86,18 @@ let prefs: UiPrefs = {
   auto_hide: false,
   widgets: true,
   tiles: { wave: true, spectrum: true, system: true, radar: true, clock: true, globe: true, load: true, hardware: true, pipeline: true },
+  fx: { depth: true, energy: true, frame: true, landing: true, details: true },
   cinematic_dim: 0.45,
   scanlines: true,
   text_only: false,
 };
 
 function merge(patch: PrefPatch): UiPrefs {
-  const { tiles, ...rest } = patch;
-  return { ...prefs, ...rest, tiles: { ...prefs.tiles, ...(tiles ?? {}) } };
+  const { tiles, fx, ...rest } = patch;
+  return { ...prefs, ...rest, tiles: { ...prefs.tiles, ...(tiles ?? {}) }, fx: { ...prefs.fx, ...(fx ?? {}) } };
 }
+/** Is this optional effect switched on? (An older backend sends no `fx` at all: everything on.) */
+const fxOn = (k: (typeof FX)[number]): boolean => prefs.fx?.[k] !== false;
 
 /** Which instrument tiles are laid out: the enabled ones; panel shows at most three (in TILE_ORDER). */
 function layoutTiles(): void {
@@ -116,8 +121,11 @@ function applyPrefs(p: UiPrefs, { local = false } = {}): void {
   body.classList.toggle("no-status", !p.show_status);
   body.classList.toggle("no-scanlines", !p.scanlines);
   body.classList.toggle("text-only", p.text_only);
+  for (const k of FX) body.classList.toggle(`fx-${k}`, fxOn(k));
+  scene.setFx({ depth: fxOn("depth"), energy: fxOn("energy") });
   el.hbMute.title = p.text_only ? "Text-only mode is on — click to let him speak again" : "Text-only mode: show replies, don't speak them";
   layoutTiles();
+  layoutFx(); // the wiring follows the instruments that are showing; the frame its switch
   if (!local) bridge.applyPrefs({ corner: p.corner, auto_hide: p.auto_hide, text_only: p.text_only }); // window: docking, auto-hide, tray tick
   // already resting in the corner: apply the auto-hide choice now rather than after the next turn
   if (mode === "compact" && state === "idle" && body.classList.contains("resting")) bridge.setVisible(!p.auto_hide);
@@ -145,6 +153,7 @@ async function inMotion(run: () => Promise<unknown>): Promise<void> {
   } finally {
     moving--;
     reportBounds();
+    layoutFx(); // the frame and the wiring follow the layout
   }
 }
 /** What a layout animation needs to know about this page (transitions.ts). The folded-away conversation of a resting
@@ -153,6 +162,7 @@ async function inMotion(run: () => Promise<unknown>): Promise<void> {
 const motion = {
   reactor: scene,
   skip: (x: HTMLElement) => x.id === "convo" && mode === "compact" && !body.classList.contains("engaged"),
+  effects: { landing: () => fxOn("landing"), landed, trace },
 };
 
 // ---- corner --------------------------------------------------------------------------------------
@@ -163,6 +173,7 @@ function moveToCorner(c: Corner): void {
   const apply = (): void => {
     for (const x of CORNERS) body.classList.toggle(`corner-${x}`, x === c);
     setDrag(0, 0);
+    updateLean();
   };
   if (live) void inMotion(() => relayout(apply, { ...motion, whole: () => mode !== "compact" }));
   else apply();
@@ -213,11 +224,36 @@ window.addEventListener("resize", () => {
   reportBounds();
 });
 
+// ---- the reactor's bearing (the `depth` effect) ----------------------------------------------------
+/** Docked in a corner, the reactor turns a little towards the middle of the screen; centred, it faces you. */
+function updateLean(): void {
+  const c = corner ?? prefs.corner;
+  if (mode === "cinematic") scene.setLean(0, 0);
+  else scene.setLean(c.endsWith("left") ? 1 : -1, c.startsWith("bottom") ? 1 : -1);
+}
+/** …and towards the mouse, where it can see it (the corner HUD is click-through and never does). */
+let pointerQueued = false;
+window.addEventListener(
+  "pointermove",
+  (e) => {
+    if (mode === "compact" || pointerQueued) return;
+    pointerQueued = true;
+    requestAnimationFrame(() => {
+      pointerQueued = false;
+      const r = el.scene.getBoundingClientRect();
+      scene.setPointer((e.clientX - (r.left + r.width / 2)) / (window.innerWidth / 2), -(e.clientY - (r.top + r.height / 2)) / (window.innerHeight / 2));
+    });
+  },
+  { passive: true },
+);
+document.documentElement.addEventListener("pointerleave", () => scene.setPointer(0, 0));
+
 // ---- modes --------------------------------------------------------------------------------------
 function setMode(m: Mode): void {
   mode = m;
   for (const x of MODES) body.classList.toggle(x, x === m);
   setDrag(0, 0); // a dragged panel returns to its corner with any mode change
+  updateLean();
   layoutTiles();
   el.hbExpand.textContent = m === "cinematic" ? "⤡" : "⤢";
   el.hbExpand.title = m === "cinematic" ? "Panel" : "Full interface  (Ctrl+Shift+M)";
@@ -310,7 +346,7 @@ function setState(s: JarvisState): void {
   scene.setState(s);
   inst.setState(s);
   bridge.setState(s); // tray icon colour
-  el.stateText.textContent = STATE_LABEL[s] ?? s.toUpperCase();
+  decode(el.stateText, STATE_LABEL[s] ?? s.toUpperCase()); // resolves out of scrambled glyphs (the `details` effect)
   setAccent(STATE_HEX[s] ?? STATE_HEX.idle);
   body.dataset.state = s;
   if (s !== "speaking" && s !== "thinking") {
@@ -332,7 +368,8 @@ function setState(s: JarvisState): void {
 function addMsg(kind: "user" | "assistant" | "notice" | "reminder", text: string): HTMLDivElement {
   const d = document.createElement("div");
   d.className = `msg ${kind}`;
-  d.textContent = text;
+  if (kind === "notice") decode(d, text, 420); // system notices resolve out of noise (the `details` effect)
+  else d.textContent = text;
   el.transcript.appendChild(d);
   while (el.transcript.children.length > 60) el.transcript.removeChild(el.transcript.firstChild!);
   el.transcript.scrollTop = el.transcript.scrollHeight;
@@ -367,7 +404,8 @@ function onFinal(text: string): void {
 
 // ---- tool chips -------------------------------------------------------------------------------
 function argSummary(args: Record<string, unknown>): string {
-  const vals = Object.values(args).filter((v) => typeof v === "string" || typeof v === "number") as (string | number)[];
+  // strings, numbers and lists of them ("turn_off": ["energy", "clock"]) — the rest says nothing at a glance
+  const vals = Object.values(args).flatMap((v) => (Array.isArray(v) ? v : [v])).filter((v) => typeof v === "string" || typeof v === "number") as (string | number)[];
   const s = vals.map(String).join(", ");
   return s.length > 42 ? s.slice(0, 40) + "…" : s;
 }
@@ -447,6 +485,7 @@ el.hbExpand.onclick = () => requestMode(mode === "cinematic" ? "panel" : "cinema
 el.hbClose.onclick = () => requestMode("compact");
 applyPrefs(prefs, { local: true });
 setMode(urlMode ?? "panel");
+initFx(); // the frame, the wiring, the shockwave (fx.ts) — after the first layout exists
 
 // ---- input ------------------------------------------------------------------------------------
 el.form.onsubmit = (e) => {
@@ -586,6 +625,22 @@ function onCommand(ev: UiCommand): void {
       break;
     case "shutdown":
       if (!bridge.quit()) addMsg("notice", "POWERING DOWN"); // the backend stops itself when no window is attached
+      break;
+    case "settings": // "open your settings": the drawer lives in the panel and the full interface
+      bridge.show();
+      if (mode === "compact") requestMode("panel");
+      settings.open();
+      break;
+    case "close_settings":
+      settings.close();
+      break;
+    case "clear": // "new conversation": he has forgotten it, so the transcript goes too
+      el.transcript.replaceChildren();
+      el.tools.replaceChildren();
+      toolChips.clear();
+      streaming = null;
+      streamNode = null;
+      streamText = "";
       break;
   }
 }

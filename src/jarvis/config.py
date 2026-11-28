@@ -1,7 +1,8 @@
 """Typed configuration loaded from config/settings.yaml, overridable via env (JARVIS__SECTION__KEY).
 
-Priority, highest first: environment variables (incl. the project's `.env`) → `data/ui.json` (HUD preferences changed
-at runtime) → `config/settings.yaml` + `config/permissions.yaml` → the defaults below.
+Priority, highest first: environment variables (incl. the project's `.env`) → what was changed while running, by voice,
+by typed text or in the HUD's settings drawer (`data/ui.json` for the HUD preferences, `data/settings.json` for the
+rest — see jarvis/options.py) → `config/settings.yaml` + `config/permissions.yaml` → the defaults below.
 """
 
 from __future__ import annotations
@@ -106,6 +107,7 @@ class AudioCfg(BaseModel):
 
 Corner = Literal["bottom-right", "bottom-left", "top-right", "top-left"]
 TILES = ("wave", "spectrum", "system", "radar", "clock", "globe", "load", "hardware", "pipeline")  # instruments, see hud/src/widgets.ts
+FX = ("depth", "energy", "frame", "landing", "details")  # optional visual effects, see hud/src/scene.ts and fx.ts
 
 
 class UICfg(BaseModel):
@@ -127,6 +129,7 @@ class UICfg(BaseModel):
     auto_hide: bool = False  # hide the window completely while resting; it reappears on "Hey Jarvis" / activity
     widgets: bool = True  # master switch for the side instruments in panel/cinematic modes
     tiles: dict[str, bool] = Field(default_factory=lambda: dict.fromkeys(TILES, True))  # per-instrument switches
+    fx: dict[str, bool] = Field(default_factory=lambda: dict.fromkeys(FX, True))  # per-effect switches (all optional looks)
     cinematic_dim: float = Field(0.45, ge=0.0, le=0.9)  # how much the full-screen mode darkens the desktop behind it
     scanlines: bool = True  # cinematic mode only
     # Text-only mode: Jarvis never speaks — replies (and confirmations, reminders) appear on the HUD only. He still
@@ -136,7 +139,7 @@ class UICfg(BaseModel):
 
 # Keys of UICfg that the HUD may change at runtime and that are persisted to data/ui.json.
 UI_PREF_KEYS = (
-    "corner", "idle_opacity", "linger_s", "reactor_size", "show_convo", "show_status", "auto_hide", "widgets", "tiles", "cinematic_dim", "scanlines", "text_only",
+    "corner", "idle_opacity", "linger_s", "reactor_size", "show_convo", "show_status", "auto_hide", "widgets", "tiles", "fx", "cinematic_dim", "scanlines", "text_only",
 )
 UI_PREFS_PATH = DATA_DIR / "ui.json"
 
@@ -162,16 +165,50 @@ def save_ui_prefs(ui: UICfg) -> None:
 
 
 def update_ui_prefs(ui: UICfg, patch: dict[str, Any]) -> UICfg:
-    """Validated merge of a (partial) prefs patch; `tiles` merges per key. Raises pydantic.ValidationError on bad values."""
+    """Validated merge of a (partial) prefs patch; `tiles` and `fx` merge per key. Raises pydantic.ValidationError on bad values."""
     data = ui.model_dump()
     for k, v in patch.items():
         if k not in UI_PREF_KEYS:
             continue
         if k == "tiles" and isinstance(v, dict):
             data["tiles"] = {**data["tiles"], **{t: bool(on) for t, on in v.items() if t in TILES}}
+        elif k == "fx" and isinstance(v, dict):
+            data["fx"] = {**data["fx"], **{f: bool(on) for f, on in v.items() if f in FX}}
         else:
             data[k] = v
     return UICfg.model_validate(data)
+
+
+# Settings outside `ui:` that can be changed while Jarvis runs ("speak slower", "follow-up window 15 seconds" — see
+# jarvis/options.py, which owns the list) are remembered here as {"section.key": value}.
+RUNTIME_PATH = DATA_DIR / "settings.json"
+
+
+def load_runtime_overrides() -> dict[str, Any]:
+    """Values changed at runtime, for the keys that may be (anything else in the file is ignored; so is a corrupt file)."""
+    try:
+        data = json.loads(RUNTIME_PATH.read_text(encoding="utf-8")) if RUNTIME_PATH.exists() else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not data:
+        return {}
+    from jarvis.options import persisted_paths  # here, not at the top: that module imports this one
+
+    allowed = persisted_paths()
+    return {k: v for k, v in data.items() if k in allowed}
+
+
+def save_runtime_override(path: str, value: Any) -> None:
+    """Remember one runtime-changed setting ("tts.speed") for the next start."""
+    try:
+        data = json.loads(RUNTIME_PATH.read_text(encoding="utf-8")) if RUNTIME_PATH.exists() else {}
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[path] = value
+    RUNTIME_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RUNTIME_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 class ToolsCfg(BaseModel):
@@ -219,7 +256,8 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 
 def _file_settings() -> dict[str, Any]:
-    """settings.yaml + permissions.yaml, with the HUD's saved preferences (data/ui.json) laid over the `ui:` section."""
+    """settings.yaml + permissions.yaml, with what was changed at runtime laid over them: the HUD's preferences
+    (data/ui.json) over the `ui:` section, the other runtime-changeable settings (data/settings.json) over theirs."""
     data = _load_yaml(CONFIG_DIR / "settings.yaml")
     data["permissions"] = _load_yaml(CONFIG_DIR / "permissions.yaml")
     # Preferences changed from the HUD's settings drawer win over settings.yaml (both the window process and the
@@ -227,9 +265,14 @@ def _file_settings() -> dict[str, Any]:
     overrides = load_ui_prefs()
     if overrides:
         ui = data.get("ui") or {}
-        if "tiles" in overrides and isinstance(ui.get("tiles"), dict):
-            overrides["tiles"] = {**ui["tiles"], **overrides["tiles"]}
+        for key in ("tiles", "fx"):  # per-key switches: what the file does not mention keeps its settings.yaml value
+            if key in overrides and isinstance(ui.get(key), dict):
+                overrides[key] = {**ui[key], **overrides[key]}
         data["ui"] = {**ui, **overrides}
+    for path, value in load_runtime_overrides().items():
+        section, _, key = path.partition(".")
+        if key and "." not in key:
+            data[section] = {**(data.get(section) or {}), key: value}
     return data
 
 

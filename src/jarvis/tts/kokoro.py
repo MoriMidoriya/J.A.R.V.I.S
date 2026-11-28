@@ -62,6 +62,13 @@ class KokoroTTS(TTSEngine):
             logger.info("Kokoro loaded on {} in {:.1f}s (voice {})", device, time.perf_counter() - t0, self.voice)
         return self._pipe
 
+    def use_voice(self, voice: str) -> None:
+        """Switch voice while running ("change your voice to Lewis"). The voice pack is loaded first — a new one is
+        fetched once, about half a megabyte — so a name that does not exist, or no network, raises here instead of
+        leaving him without a voice."""
+        self._pipeline().load_voice(voice)
+        self.voice = voice
+
     def synthesize(self, text: str) -> Iterator[np.ndarray]:
         text = clean_for_speech(text)
         if not text:

@@ -8,6 +8,8 @@
     "speak again" / "voice mode"           → text_mode(False)
     "move to the top left", "bigger",
     "hide the clock", "auto-hide on"…      → hud_settings(...)      the same preferences as the settings drawer
+    "turn off the particles", "no effects",
+    "speak slower", "start with Windows"…  → hud_settings(turn_on / turn_off / speech_speed / …)   everything in jarvis/options.py
     "power down" / "shut yourself down"    → quit_jarvis            tier `confirm`: he asks first, says goodbye, then quits
 
 hud_display and quit_jarvis only *emit* a `UiCommand`; the Qt shell (through the HUD page's bridge, see ui/window.py) is
@@ -15,6 +17,11 @@ what actually hides, shows, switches mode or quits. `quit_jarvis` additionally s
 attached (browser-tab or `--no-ui` use), after the farewell has been spoken. text_mode / hud_settings go through the
 hub's `set_prefs` — exactly what the settings drawer does — so they are validated, persisted in data/ui.json and
 broadcast to every HUD.
+
+What can be switched or changed by name is not listed here but in jarvis/options.py: an option declared there can be
+named in hud_settings' turn_on / turn_off, a value declared there gets a typed argument of its own (both are generated
+from that list, descriptions included), and plain requests for it never reach the model at all — the voice pipeline
+runs the tool directly (options.parse).
 """
 
 from __future__ import annotations
@@ -26,9 +33,10 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, Literal
 
 from loguru import logger
-from pydantic import Field, ValidationError
+from pydantic import AliasChoices, Field, ValidationError
 
-from jarvis.config import TILES, Corner, UICfg, get_settings
+from jarvis import options
+from jarvis.config import Corner, UICfg, get_settings
 from jarvis.events import Event, UiCommand
 from jarvis.tools.registry import ToolError, registry, tool
 
@@ -68,10 +76,23 @@ async def _apply(patch: dict[str, Any]) -> None:
         raise ToolError(f"I can't set that: {msg}.") from None
 
 
+async def _command(action: str, mode: str | None = None) -> None:
+    bus = registry.bus
+    if bus is None:
+        raise options.OptionError("the HUD is not connected")
+    await bus.emit(UiCommand(action=action, mode=mode))  # type: ignore[arg-type]
+
+
+# The window keeps its own mode, whether it is hidden and its settings drawer; these carry such a request to it when
+# it comes through the settings tool ("turn off the HUD and the particles") rather than through hud_display.
+options.on_change("hud", lambda action: _command(action))
+options.on_change("mode", lambda mode: _command("mode", mode))
+options.on_change("drawer", lambda action: _command(action))
+
 Action = Literal["show", "hide", "compact", "panel", "cinematic"]
 
 
-@tool(summary="HUD: {action}")
+@tool(summary="HUD: {action}", speak_result=True)  # its own words are the reply: no second round with the model for "Panel open."
 async def hud_display(
     action: Annotated[
         Action,
@@ -89,9 +110,9 @@ async def hud_display(
         raise ToolError("The HUD is not connected.")
     if action in ("show", "hide"):
         await bus.emit(UiCommand(action=action))
-        return "The HUD is hidden; I am still listening." if action == "hide" else "The HUD is back."
+        return f"Hidden, {_title()} — I am still listening." if action == "hide" else f"Here I am, {_title()}."
     await bus.emit(UiCommand(action="mode", mode=action))
-    return {"compact": "Back in the corner.", "panel": "Panel open.", "cinematic": "Full interface up."}[action]
+    return {"compact": f"Back in the corner, {_title()}.", "panel": f"Panel open, {_title()}.", "cinematic": f"Full interface up, {_title()}."}[action]
 
 
 @tool(summary="Text-only mode", speak_result=True)
@@ -108,24 +129,9 @@ async def text_mode(
     return f"Text-only mode, {_title()} — I'll keep my replies on screen." if enabled else f"Voice back on, {_title()}."
 
 
-TILE_NAMES = {
-    "wave": "audio", "spectrum": "spectrum", "system": "system gauges", "radar": "telemetry", "clock": "clock", "globe": "globe",
-    "load": "load history", "hardware": "hardware", "pipeline": "pipeline",
-}
-# What people call the instruments → tile id (the 8B model also likes to pass "the clock widget", so match by word).
-TILE_WORDS = {
-    "wave": ("wave", "waveform", "audio", "oscilloscope", "sound"),
-    "spectrum": ("spectrum", "analyzer", "analyser", "frequencies", "frequency"),
-    "system": ("system", "gauges", "gauge", "cpu", "memory", "vram", "gpu", "stats"),
-    "radar": ("radar", "telemetry", "sweep"),
-    "clock": ("clock", "time", "date"),
-    "globe": ("globe", "earth", "world", "map", "planet"),
-    "load": ("load", "history", "cores", "core", "graph", "graphs"),
-    "hardware": ("hardware", "temperature", "temperatures", "temps", "thermal", "thermals", "drives", "drive", "disk", "disks", "storage"),
-    "pipeline": ("pipeline", "latency", "latencies", "timings", "timing"),
-}
 SIZE_STEP = 60
 BRIGHTNESS_STEP = 15
+_NAMED = options.catalogue()  # what turn_on / turn_off may name — generated, like the tool's last few arguments, from jarvis/options.py
 
 
 def _words(text: str) -> set[str]:
@@ -154,22 +160,10 @@ def _parse_adjust(text: str) -> set[str]:
     return out
 
 
-def _parse_tiles(value: list[str] | str | None) -> list[str]:
+def _items(value: list[str] | str | None) -> list[str]:
     if not value:
         return []
-    items = [value] if isinstance(value, str) else [str(v) for v in value]
-    found: list[str] = []
-    for item in items:
-        w = _words(item)
-        hits = [t for t, names in TILE_WORDS.items() if w & set(names)]
-        if not hits:
-            raise ToolError(f"I don't have an instrument called '{item}'. The instruments are: {', '.join(TILE_NAMES.values())}.")
-        found += [h for h in hits if h not in found]
-    return found
-
-
-def _join(items: list[str]) -> str:
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+    return [str(v) for v in ([value] if isinstance(value, str) else value) if str(v).strip()]
 
 
 def _onoff(v: bool) -> str:
@@ -177,17 +171,19 @@ def _onoff(v: bool) -> str:
 
 
 def _describe(cur: UICfg) -> str:
-    off = [TILE_NAMES[t] for t in TILES if not cur.tiles.get(t, True)]
-    inst = "off" if not cur.widgets else ("all on" if not off else f"on except {_join(off)}")
+    s = get_settings()
+    off = [o.label for o in options.OPTIONS if o.group == "instrument" and not cur.tiles.get(o.key.split(".", 1)[1], True)]
+    inst = "off" if not cur.widgets else ("all on" if not off else f"on except {options._join(off)}")
+    more = options.report(s)
     return (
         f"Reactor in the {cur.corner.replace('-', ' ')}, {cur.reactor_size} pixels, idle brightness {round(cur.idle_opacity * 100)} percent; "
         f"conversation {_onoff(cur.show_convo)}, lingers {cur.linger_s:g} seconds; status word {_onoff(cur.show_status)}; "
         f"auto-hide {_onoff(cur.auto_hide)}; instruments {inst}; desktop dim {round(cur.cinematic_dim * 100)} percent; "
-        f"scanlines {_onoff(cur.scanlines)}; text-only mode {_onoff(cur.text_only)}."
+        f"scanlines {_onoff(cur.scanlines)}; text-only mode {_onoff(cur.text_only)}. {more[0].upper()}{more[1:]}"
     )
 
 
-@tool(summary="HUD settings", speak_result=True)
+@tool(summary="HUD settings", speak_result=True, extra_params=options.tool_params())
 async def hud_settings(
     corner: Annotated[str | None, Field(description="Corner the reactor docks in: top-left, top-right, bottom-left or bottom-right")] = None,
     adjust: Annotated[
@@ -195,40 +191,65 @@ async def hud_settings(
         Field(description="Relative change ('a bit bigger', 'dimmer') — one of: bigger, smaller (reactor size ±60 px), brighter, dimmer (idle brightness ±15 points)"),
     ] = None,
     reactor_size: Annotated[
-        int | None, Field(ge=200, le=400, description="Reactor size in pixels, 200–400 — only when the user names a number; otherwise use adjust")
+        Annotated[int, Field(ge=200, le=400)] | str | None,
+        Field(description="Reactor size in pixels, 200–400 — only when the user names a number; otherwise use adjust"),
     ] = None,
     idle_brightness: Annotated[
-        int | None,
-        Field(ge=10, le=100, description="Brightness of the resting reactor, percent 10–100 — only when the user names a number; otherwise use adjust"),
+        Annotated[int, Field(ge=10, le=100)] | str | None,
+        Field(description="Brightness of the resting reactor, percent 10–100 — only when the user names a number; otherwise use adjust"),
     ] = None,
-    linger_s: Annotated[float | None, Field(ge=0, le=120, description="Seconds the conversation stays unfolded after a turn, 0–120")] = None,
+    linger_s: Annotated[Annotated[float, Field(ge=0, le=120)] | str | None, Field(description="Seconds the conversation stays unfolded after a turn, 0–120")] = None,
     show_conversation: Annotated[bool | None, Field(description="Show the last lines of conversation beside the reactor")] = None,
     show_status: Annotated[bool | None, Field(description="Show the STANDBY / LISTENING status word under the reactor")] = None,
     auto_hide: Annotated[bool | None, Field(description="Hide the HUD completely while idle; it comes back on 'Hey Jarvis'")] = None,
     instruments: Annotated[bool | None, Field(description="All side instruments (panel / full interface) on or off")] = None,
-    tiles_on: Annotated[
-        list[str] | str | None,
-        Field(
-            description="Instruments to turn on: wave (audio I/O), spectrum, system (CPU/MEM/GPU/VRAM gauges), radar (telemetry), clock, globe, "
-            "load (load history + cores), hardware (temperatures, drives), pipeline (latencies)"
-        ),
-    ] = None,
-    tiles_off: Annotated[list[str] | str | None, Field(description="Instruments to turn off (same names)")] = None,
-    desktop_dim: Annotated[int | None, Field(ge=0, le=90, description="How much the full interface darkens the desktop, percent 0–90")] = None,
+    turn_on: Annotated[list[str] | str | None, Field(validation_alias=AliasChoices("turn_on", "tiles_on"), description=_NAMED["turn_on"])] = None,
+    turn_off: Annotated[list[str] | str | None, Field(validation_alias=AliasChoices("turn_off", "tiles_off"), description=_NAMED["turn_off"])] = None,
+    desktop_dim: Annotated[Annotated[int, Field(ge=0, le=90)] | str | None, Field(description="How much the full interface darkens the desktop, percent 0–90")] = None,
     scanlines: Annotated[bool | None, Field(description="Scanline overlay in the full interface")] = None,
+    **values: Any,  # one argument per value / action in jarvis/options.py that has none above: speech_speed, voice, …
 ) -> str:
-    """Change Jarvis' OWN HUD preferences — the same ones as his settings drawer: which corner the reactor sits in, its
-    size and idle brightness, how long the conversation lingers, conversation / status word on or off, auto-hide, which
-    instruments show, desktop dim and scanlines. Pass only what should change: 'move to the top left' → corner=top-left;
-    'bigger' / 'a bit dimmer' → adjust=bigger / adjust=dimmer (never invent a number — reactor_size and idle_brightness
-    are for when the user says one); 'hide the clock' → tiles_off=[clock]; 'turn on auto-hide' → auto_hide=true. With
-    no arguments it reports the current settings. For switching modes or hiding the HUD use hud_display; for text-only
-    mode use text_mode."""
+    """Change Jarvis' OWN settings — how his HUD looks and how he himself behaves; never Windows or the PC (its volume,
+    screen brightness, dark mode, Wi-Fi are not his: they have their own tools or none). Pass only what should change.
+    The HUD: 'move to the top left' → corner=top-left; 'bigger' / 'a bit dimmer' → adjust=bigger / adjust=dimmer (never
+    invent a number — reactor_size and idle_brightness are for when the user says one); 'turn on auto-hide' →
+    auto_hide=true; also how long the conversation lingers, conversation / status word, desktop dim, scanlines.
+    Anything switched on or off by name → turn_on / turn_off: an instrument ('hide the clock' → turn_off=[clock]), a visual
+    effect of the HUD ('no effects' → turn_off=[effects]), casual conversation, autostart.
+    How he himself speaks and listens — his speed and voice, how long he waits for the user to finish, how long he
+    listens on after a reply, the wake word's sensitivity — has arguments of its own (the last ones).
+    With no arguments it reports the current settings. For switching modes or hiding the HUD use hud_display; for
+    text-only mode use text_mode."""
     if _current_prefs is None:
         raise ToolError("Settings are not available right now.")
+    s = get_settings()
     cur = _current_prefs()
     patch: dict[str, Any] = {}
     said: list[str] = []
+
+    # Everything named rather than given its own argument: resolved against the list in jarvis/options.py. The 8B model
+    # passes loose phrases ("the clock widget", "cpu and gpu gauges", "particle effect"), so this reading is lenient.
+    named: list[options.Change] = []
+    for items, op in ((turn_on, "on"), (turn_off, "off")):
+        for item in _items(items):
+            found = options.resolve(options.norm(item), op, lenient=True, explicit=True)
+            if not found:
+                raise ToolError(
+                    f"I have nothing called '{item}' that I can switch {op}. I can switch my instruments ({options.listing('instrument')}), "
+                    f"my effects ({options.listing('effect')}) and a few habits; modes and hiding the HUD are hud_display."
+                )
+            named += found
+    # The model also writes a word where a figure belongs (idle_brightness="dimmer", linger_s="20 seconds", desktop_dim="40%"):
+    # the number arguments accept that, and it is read like the generated arguments are.
+    worded = {"reactor_size": reactor_size, "idle_brightness": idle_brightness, "linger_s": linger_s, "desktop_dim": desktop_dim}
+    reactor_size, idle_brightness, linger_s, desktop_dim = (None if isinstance(v, str) else v for v in worded.values())
+    try:
+        for param, value in {**values, **{k: v for k, v in worded.items() if isinstance(v, str)}}.items():
+            if param in options.BY_PARAM and (found_one := options.from_arg(options.BY_PARAM[param], value)) is not None:
+                named.append(found_one)  # a figure, 'up' / 'down' (or the option's own word for it), a choice, true
+        plan = options.plan(named, s)
+    except options.OptionError as e:
+        raise ToolError(str(e)) from None
 
     # The 8B model sometimes passes phrases ("move to the top left", "the upper right corner", "a bit bigger") — read them.
     adjustments: set[str] = set()
@@ -277,27 +298,22 @@ async def hud_settings(
         want("auto_hide", auto_hide, f"auto-hide {_onoff(auto_hide)}", cur.auto_hide)
     if instruments is not None:
         want("widgets", instruments, f"instruments {_onoff(instruments)}", cur.widgets)
-    on, off = _parse_tiles(tiles_on), _parse_tiles(tiles_off)
-    tiles = {t: True for t in on if not cur.tiles.get(t, True)} | {t: False for t in off if cur.tiles.get(t, True)}
-    if on and not cur.widgets and instruments is None:
-        patch["widgets"] = True  # turning one instrument on while the master is off would show nothing
-        said.append("instruments on")
-    if tiles:
-        patch["tiles"] = tiles
-    for group, state in ((on, True), (off, False)):
-        changed = [TILE_NAMES[t] for t in group if t in tiles]
-        same = [TILE_NAMES[t] for t in group if t not in tiles]
-        if changed:
-            said.append(f"{_join(changed)} {_onoff(state)}")
-        if same:
-            already.append(f"{_join(same)} {_onoff(state)}")
     if desktop_dim is not None:
         want("cinematic_dim", desktop_dim / 100, f"desktop dim {desktop_dim} percent", cur.cinematic_dim)
     if scanlines is not None:
         want("scanlines", scanlines, f"scanlines {_onoff(scanlines)}", cur.scanlines)
+    for key, value in plan.ui.items():  # the named HUD switches join the same patch: one save, one broadcast
+        patch[key] = {**patch.get(key, {}), **value} if isinstance(value, dict) else value
+    said += plan.said
+    already += plan.already
 
-    if not patch and not already:
+    if not patch and not plan.writes and not already:
         return _describe(cur)
+    try:
+        for opt, value in plan.writes:  # what is not a HUD preference (his voice, his listening): these can refuse
+            await options.commit(opt, value, s)
+    except options.OptionError as e:
+        raise ToolError(str(e)) from None
     if patch:
         await _apply(patch)
     parts = []

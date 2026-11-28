@@ -4,6 +4,10 @@
  *  Everything else leaves first (shutter-wipe, in the old layout), then re-enters in the new layout one piece after
  *  another while the reactor is still travelling. Total ≈ 1.2 s.
  *
+ *  With the `landing` effect the instruments wait for the reactor instead: when it lands, a shockwave runs out from
+ *  it and each instrument is traced in by lines as the wave passes (fx.ts) — about half a second more, on purpose.
+ *  With the `depth` effect the reactor banks into its flight (scene.ts setBank).
+ *
  *  The flight is measured on the reactor *canvas* — a square, centred in its grid cell whatever the cell's shape
  *  (style.css) — not on the cell: the cells differ in aspect (250² in the corner, 518×330 in the panel, ~1000×760 full
  *  screen), and flying the cell made the reactor start its flight shrunk and off to one side. And it is never scaled as
@@ -32,9 +36,21 @@ const EASE_FLIGHT = [0.45, 0, 0.1, 1] as const; // the reactor: a soft launch, a
 export type Reactor = {
   beginFlight(side: number, zoom: number): void;
   setZoom(zoom: number): void;
+  setBank(dx: number, dy: number, amount: number): void;
   endFlight(): void;
   surge(): void;
+  land(): void;
   onFrame: ((now: number) => void) | null;
+};
+
+/** The optional effects around a landing (fx.ts), as main.ts hands them in. */
+export type Effects = {
+  /** Is the landing effect on? Then the instruments are left dark until the reactor is down and `trace` brings them in. */
+  landing(): boolean;
+  /** The reactor is down in its new place. Returns how many ms its landing effect plays outside the HUD box. */
+  landed(): number;
+  /** Bring these (invisible) instruments in; resolves when the last one is showing. */
+  trace(tiles: HTMLElement[]): Promise<void>;
 };
 
 export type Options = {
@@ -45,6 +61,7 @@ export type Options = {
   /** Asked when the change is about to run: true = nothing is re-arranged inside the HUD box, it only moves (the
    *  panel going to another corner) — the whole box glides instead of being taken apart. */
   whole?: () => boolean;
+  effects?: Effects;
 };
 
 let running: Promise<void> | null = null;
@@ -129,6 +146,7 @@ function fly(reactor: Reactor, from: Disc, to: Disc): Promise<void> {
   const place = (p: number): void => {
     cell.style.transform = `translate(${dx * (1 - p)}px, ${dy * (1 - p)}px)`;
     reactor.setZoom((from.side * Math.exp(grow * p)) / big);
+    reactor.setBank(-dx, -dy, Math.sin(Math.PI * p)); // leaning into the turn, level again on landing
   };
   return new Promise((resolve) => {
     let elapsed = 0;
@@ -161,6 +179,7 @@ function fly(reactor: Reactor, from: Disc, to: Disc): Promise<void> {
 /** Take the layout apart, change it, put it together again around the flying reactor. */
 async function rearrange(apply: () => void, opts: Options): Promise<void> {
   const body = document.body;
+  let dark: Animation[] = []; // instruments held invisible until they are traced in (the landing effect)
   body.classList.add("switching", "leaving"); // leaving: the panel's frame fades out in place (style.css)
   try {
     // 1. everything but the reactor leaves, in the current layout
@@ -180,11 +199,26 @@ async function rearrange(apply: () => void, opts: Options): Promise<void> {
     const flight = fly(opts.reactor, from, to);
     mark("switch: flight set up");
 
-    // 3. its pieces unfold one after another while the reactor is travelling
-    const ins = parts(opts.skip).map((el, i) => wipeIn(el, IN_DELAY_MS + i * STAGGER_MS));
-    await Promise.all([flight, done(ins, IN_DELAY_MS + ins.length * STAGGER_MS + IN_MS)]);
+    // 3. its pieces unfold one after another while the reactor is travelling — except, with the landing effect, the
+    //    instruments: they stay dark until the reactor is down and are then traced in from it
+    const fx = opts.effects;
+    const all = parts(opts.skip);
+    const tiles = fx?.landing() ? all.filter((el) => el.classList.contains("tile")) : [];
+    dark = tiles.map((el) => el.animate([{ opacity: 0 }, { opacity: 0 }], { duration: 1, fill: "forwards" }));
+    // into the corner the reactor flies straight across where the conversation unfolds: let it pass first
+    const wait = document.body.classList.contains("compact") ? FLIGHT_MS * 0.55 : IN_DELAY_MS;
+    const ins = all.filter((el) => !tiles.includes(el)).map((el, i) => wipeIn(el, wait + i * STAGGER_MS));
+    const unfolded = done(ins, wait + ins.length * STAGGER_MS + IN_MS);
+    await flight;
+    if (fx?.landing()) opts.reactor.land();
+    const shock = sleep(fx?.landed() ?? 0); // the shockwave leaves at once …
+    await Promise.race([new Promise((r) => requestAnimationFrame(r)), sleep(60)]); // … and the tracing starts a frame later: one thing per frame
+    const traced = tiles.length && fx ? fx.trace(tiles) : Promise.resolve();
+    dark.forEach((a) => a.cancel()); // trace() holds them at its own first keyframe from here on
+    await Promise.all([unfolded, shock, Promise.race([traced, sleep(2500)])]);
     mark("switch: done");
   } finally {
+    dark.forEach((a) => a.cancel()); // whatever happened, never leave an instrument invisible
     opts.reactor.endFlight();
     body.classList.remove("switching", "leaving");
   }

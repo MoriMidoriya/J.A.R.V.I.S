@@ -16,8 +16,18 @@
  *  Light level still pulses, but gently: bloom 0.33→0.55, halo 0.10→0.32, core brightness ×1→×1.6. Everything is
  *  additive glow on black, so the final ShaderPass turns brightness into alpha (transparent window, see D17).
  *
- *  Public API: setState(), setSpeechLevel(), setMicLevel(), setSpectrum(), setVisible(), pulse(), surge(), and for the
- *  mode-switch flight beginFlight() / setZoom() / endFlight() / onFrame.
+ *  Depth (the `depth` effect): the rings are not in one plane. They are layers of a shallow bowl — the core deepest,
+ *  the brackets nearest — and the three outer rings are gimbals that tilt about slowly turning axes, while the whole
+ *  reactor leans and its lean circles. How much of all that depends on the state (POSE): nearly square-on and still
+ *  when it listens, tumbling when it thinks, spun up while booting. Square-on, every layer is drawn exactly as large as
+ *  in the flat design, so switching the effect off gives back the classic reactor.
+ *
+ *  Energy (the `energy` effect, energy.ts): particles spiral into the core while he thinks; arcs strike between the
+ *  brackets and out of the core and rings run outwards with his voice; rings run inwards with yours.
+ *
+ *  Public API: setState(), setSpeechLevel(), setMicLevel(), setSpectrum(), setVisible(), pulse(), land(), surge(),
+ *  setFx(), setLean(), setPointer(), and for the mode-switch flight beginFlight() / setZoom() / setBank() / endFlight()
+ *  / onFrame.
  *
  *  The canvas is always a square (CSS: the largest one that fits its grid cell, centred) — the reactor is a circle, so
  *  nothing is lost. Resizing is automatic and never shows an empty frame: the drawing buffer is re-rendered in the same
@@ -38,6 +48,7 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
+import { Bolts, Ripples, Vortex, type Gap } from "./energy";
 import type { JarvisState } from "./ws";
 
 // ------------------------------------------------------------------------------------------------ shaders
@@ -218,6 +229,32 @@ function haloTexture(): THREE.CanvasTexture {
   return new THREE.CanvasTexture(c);
 }
 
+// ------------------------------------------------------------------------------------------------ depth
+const FOV = 36;
+const FIT = 2.72; // world units from the centre to the canvas edge: outermost arc 2.214 + caps + room for the bloom to fade
+const CAM_D = FIT / Math.tan((FOV * Math.PI) / 360); // the camera distance at which FIT fills the canvas
+const RAD = Math.PI / 180;
+
+/** How the reactor carries itself in each state, in degrees: `wobble` = how far the whole thing leans (its axis
+ *  slowly circles), `ruler` / `brackets` / `thin` = the tilt of the three outer gimbal rings, `rate` = how fast all
+ *  the tilt axes precess (rad/s). Calm and almost square-on when it listens, tumbling when it thinks. */
+type Pose = { wobble: number; ruler: number; brackets: number; thin: number; rate: number };
+const POSE: Record<JarvisState, Pose> = {
+  booting: { wobble: 20, ruler: 22, brackets: 48, thin: -60, rate: 1.1 },
+  idle: { wobble: 8, ruler: 6, brackets: 13, thin: -18, rate: 0.26 },
+  listening: { wobble: 3, ruler: 3, brackets: 5, thin: -8, rate: 0.4 },
+  confirming: { wobble: 3, ruler: 3, brackets: 5, thin: -8, rate: 0.4 },
+  thinking: { wobble: 12, ruler: 15, brackets: 32, thin: -40, rate: 1.7 },
+  speaking: { wobble: 6, ruler: 6, brackets: 12, thin: -16, rate: 0.5 },
+  error: { wobble: 18, ruler: 10, brackets: 25, thin: -30, rate: 0 },
+};
+type GimbalKey = "ruler" | "brackets" | "thin";
+type Gimbal = { g: THREE.Group; key: GimbalKey; phase: number; speed: number; tilt: number };
+type Satellite = { obj: THREE.Mesh; orbit: THREE.Group; r: number; speed: number; phase: number; incl: number; node: number };
+
+/** The optional effects this scene implements (main.ts passes the user's switches). */
+export type SceneFx = { depth: boolean; energy: boolean };
+
 // ------------------------------------------------------------------------------------------------ scene
 export class ReactorScene {
   private renderer: THREE.WebGLRenderer;
@@ -226,8 +263,12 @@ export class ReactorScene {
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
   private clock = new THREE.Clock();
+  private fog = new THREE.Fog(0x000000, CAM_D, CAM_D + 100);
 
-  private root = new THREE.Group();
+  private root = new THREE.Group(); // scaled by the flight zoom
+  private rig = new THREE.Group(); // the reactor's orientation in space
+  private layers: { g: THREE.Group; z: number }[] = [];
+  private gimbals: Gimbal[] = [];
   private spins: Spin[] = [];
   private basics: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>[] = [];
   private lines: (THREE.LineLoop | THREE.LineSegments)[] = [];
@@ -241,7 +282,11 @@ export class ReactorScene {
   private barMat: THREE.ShaderMaterial;
   private barLen = new Float32Array(N_BARS).fill(BAR_MIN);
   private barSeed = new Float32Array(N_BARS).map(() => Math.random());
-  private satellites: { obj: THREE.Mesh; r: number; speed: number; phase: number }[] = [];
+  private satellites: Satellite[] = [];
+  private vortex = new Vortex();
+  private ripples = new Ripples();
+  private coreBolts: Bolts;
+  private ringBolts: Bolts;
 
   private color = new THREE.Color(STATE_COLOR.booting);
   private targetColor = new THREE.Color(STATE_COLOR.booting);
@@ -268,45 +313,63 @@ export class ReactorScene {
   /** Draw every other frame (~30 fps). For the resting, dimmed corner HUD; ignored while a flight is on. */
   lowPower = false;
   private skipped = false;
+
+  // depth: everything below is eased towards its target, so states and switches blend into each other
+  private fx: SceneFx = { depth: true, energy: true };
+  private depth = 1; // 0 = flat (the effect is off) … 1 = full depth
+  private pose: Pose = { ...POSE.booting };
+  private precess = 0;
+  private lean = new THREE.Vector2(); // radians: a constant tilt towards the middle of the screen (docked modes)
+  private ptrTarget = new THREE.Vector2(); // radians: tilt towards the mouse pointer
+  private ptr = new THREE.Vector2();
+  private bank = new THREE.Vector2(); // radians: tilt into the direction of a mode-switch flight
+  private rippleAt = 0;
+  private wasLoud = false;
+
   private mat4 = new THREE.Matrix4();
   private quat = new THREE.Quaternion();
+  private quat2 = new THREE.Quaternion();
+  private euler = new THREE.Euler();
   private vec = new THREE.Vector3();
   private scl = new THREE.Vector3();
+  private axis = new THREE.Vector3();
   private zAxis = new THREE.Vector3(0, 0, 1);
+  private size = new THREE.Vector2();
 
   constructor(private canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, premultipliedAlpha: false, powerPreference: "high-performance" });
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
-    this.camera = new THREE.PerspectiveCamera(36, 1, 0.1, 50);
-    this.camera.position.set(0, 0, 8);
+    this.camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 50);
+    this.camera.position.set(0, 0, CAM_D);
+    this.scene.fog = this.fog;
     this.scene.add(this.root);
+    this.root.add(this.rig);
+
+    // The layers run from the core, deepest, out and up to the brackets, nearest: you look *into* the reactor.
 
     // --- halo + core + centre dot
-    this.halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: haloTexture(), transparent: true, opacity: 0.14, blending: THREE.AdditiveBlending, depthWrite: false }));
+    this.halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: haloTexture(), transparent: true, opacity: 0.14, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
     this.halo.scale.setScalar(2.6);
-    this.root.add(this.halo);
+    this.put(this.halo, -0.55);
     this.coreMat = new THREE.ShaderMaterial({ vertexShader: FLAT_VERT, fragmentShader: CORE_FRAG, uniforms: { uColor: { value: new THREE.Color() }, uTime: { value: 0 }, uLevel: { value: 0 } }, ...ADD });
-    this.root.add(new THREE.Mesh(new THREE.PlaneGeometry(0.84, 0.84), this.coreMat));
-    const centre = dot(0.05, 2.6);
-    this.basics.push(centre);
-    this.root.add(centre);
+    this.put(new THREE.Mesh(new THREE.PlaneGeometry(0.84, 0.84), this.coreMat), -0.5);
+    this.put(this.addBasic(dot(0.05, 2.6)), -0.42);
 
     // --- inner ring + radar sweep
-    this.addLine(lineRing(0.47, 0.7), 0);
+    this.addLine(lineRing(0.47, 0.7), 0, -0.36);
     this.sweepMat = new THREE.ShaderMaterial({ vertexShader: FLAT_VERT, fragmentShader: SWEEP_FRAG, uniforms: { uColor: { value: new THREE.Color() }, uOpacity: { value: 0.4 }, uSpan: { value: 1.1 } }, ...ADD });
-    this.sweep = new THREE.Mesh(new THREE.RingGeometry(0.06, 0.46, 48, 1, 0, 1.1), this.sweepMat);
-    this.root.add(this.sweep);
+    this.sweep = this.put(new THREE.Mesh(new THREE.RingGeometry(0.06, 0.46, 48, 1, 0, 1.1), this.sweepMat), -0.36);
 
     // --- block ring, fine ticks, data ring, gap ring, bar track
-    this.addDash(dashRing(0.56, 0.7, 36, 0.62, 0.55, 0.7, 0.45), 0.1);
-    this.addLine(tickRing(0.78, 0.84, 144, 12, 0.89, 0.5), -0.06);
-    this.addLine(lineRing(0.95, 0.3), 0.03);
-    this.addDash(dashRing(1.0, 1.08, 160, 0.5, 0.75, 2.5, 0.12), 0.18);
+    this.addDash(dashRing(0.56, 0.7, 36, 0.62, 0.55, 0.7, 0.45), 0.1, -0.26);
+    this.addLine(tickRing(0.78, 0.84, 144, 12, 0.89, 0.5), -0.06, -0.14);
+    this.addLine(lineRing(0.95, 0.3), 0.03, -0.08);
+    this.addDash(dashRing(1.0, 1.08, 160, 0.5, 0.75, 2.5, 0.12), 0.18, 0);
     const gaps = new THREE.Group();
     for (let i = 0; i < 3; i++) gaps.add(this.addBasic(arcMesh(1.16, 1.175, (i / 3) * TAU, TAU / 3 - 0.35, 0.8, 1.1)));
-    this.addSpin(gaps, -0.12);
-    this.addLine(lineRing(BAR_R0 - 0.02, 0.28), 0);
+    this.spins.push({ obj: this.put(gaps, 0.1), speed: -0.12 });
+    this.addLine(lineRing(BAR_R0 - 0.02, 0.28), 0, 0.18);
 
     // --- spectrum bars
     const barGeo = new THREE.PlaneGeometry(1, 1);
@@ -314,13 +377,19 @@ export class ReactorScene {
     this.barMat = new THREE.ShaderMaterial({ vertexShader: BAR_VERT, fragmentShader: BAR_FRAG, uniforms: { uColor: { value: new THREE.Color() }, uOpacity: { value: 0.75 } }, ...ADD });
     this.bars = new THREE.InstancedMesh(barGeo, this.barMat, N_BARS);
     this.bars.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    this.root.add(this.bars);
+    this.put(this.bars, 0.18);
 
-    // --- ruler
-    this.addLine(lineRing(1.86, 0.45), 0.02);
-    this.addLine(tickRing(1.86, 1.905, 90, 15, 1.955, 0.6), 0.02);
+    // --- ruler: the first of three gimbal rings — each tilts about its own slowly turning axis
+    const ruler = new THREE.Group();
+    for (const l of [lineRing(1.86, 0.45), tickRing(1.86, 1.905, 90, 15, 1.955, 0.6)]) {
+      this.lines.push(l);
+      ruler.add(l);
+    }
+    this.spins.push({ obj: ruler, speed: 0.02 });
+    this.gimbal(ruler, 0.3, "ruler", 0.4, 0.7);
 
     // --- brackets (thick arcs with hot caps) and thin counter-rotating arcs
+    const strikes: Gap[] = [];
     for (let i = 0; i < 4; i++) {
       const start = (i / 4) * TAU + 0.35;
       const len = 1.0;
@@ -330,20 +399,37 @@ export class ReactorScene {
         cap.position.set(Math.cos(a) * 2.085, Math.sin(a) * 2.085, 0);
         this.brackets.add(this.addBasic(cap));
       }
+      strikes.push({ r0: 2.085, a0: start + len, r1: 2.085, a1: start + TAU / 4 }); // from this bracket's end cap to the next one's
     }
-    this.root.add(this.brackets);
     this.spins.push({ obj: this.brackets, speed: 0.08 });
+    this.gimbal(this.brackets, 0.42, "brackets", 2.1, 1);
     const thin = new THREE.Group();
     for (let i = 0; i < 4; i++) thin.add(this.addBasic(arcMesh(2.2, 2.214, (i / 4) * TAU + 1.9, 0.42, 0.6)));
-    this.addSpin(thin, -0.2);
+    this.spins.push({ obj: thin, speed: -0.2 });
+    this.gimbal(thin, 0.5, "thin", 4.4, -1.3);
 
-    // --- satellites
-    for (const [speed, phase] of [[0.5, 0], [-0.33, 2.1], [0.21, 4.0]] as const) {
-      const d = dot(0.028, 2.0);
-      this.root.add(d);
-      this.basics.push(d);
-      this.satellites.push({ obj: d, r: 1.955, speed, phase });
+    // --- satellites: three dots on inclined orbits that pass in front of and behind the rings
+    for (const [speed, phase, incl, node] of [[0.5, 0, 34, 0.6], [-0.33, 2.1, -26, 2.5], [0.21, 4.0, 42, 4.3]] as const) {
+      const d = this.addBasic(dot(0.028, 2.0));
+      const orbit = new THREE.Group();
+      orbit.add(d);
+      this.put(orbit, 0.3);
+      this.satellites.push({ obj: d, orbit, r: 1.955, speed, phase, incl: incl * RAD, node });
     }
+
+    // --- energy (energy.ts): particles while thinking, arcs and ripples while speaking
+    this.rig.add(this.vortex.group);
+    this.put(this.ripples.group, 0.22);
+    this.coreBolts = new Bolts(
+      () => {
+        const a = Math.random() * TAU;
+        return { r0: 0.14, a0: a, r1: Math.random() < 0.4 ? 0.8 : 0.5, a1: a + (Math.random() - 0.5) * 0.5 };
+      },
+      3, 16, 0.07, 0.022,
+    );
+    this.put(this.coreBolts.mesh, -0.3);
+    this.ringBolts = new Bolts(() => strikes[Math.floor(Math.random() * strikes.length)], 4, 13, 0.1, 0.03);
+    this.brackets.add(this.ringBolts.mesh);
 
     // --- post
     this.composer = new EffectComposer(this.renderer);
@@ -360,23 +446,36 @@ export class ReactorScene {
     this.loop();
   }
 
+  /** Add `obj` to the reactor `z` world units in front of (+) or behind (−) its middle plane. frame() shrinks or grows
+   *  each layer so that, seen square-on, it is exactly as big as if it lay in the plane: flat, the picture is the
+   *  classic reactor — and any tilt shows the depth. */
+  private put<T extends THREE.Object3D>(obj: T, z: number): T {
+    const g = new THREE.Group();
+    g.add(obj);
+    this.rig.add(g);
+    this.layers.push({ g, z });
+    return obj;
+  }
+  /** A layer that also tilts: about an axis in its plane at angle `phase`, which precesses at `speed` × the pose's rate. */
+  private gimbal(obj: THREE.Object3D, z: number, key: GimbalKey, phase: number, speed: number): void {
+    const g = new THREE.Group();
+    g.add(obj);
+    this.put(g, z);
+    this.gimbals.push({ g, key, phase, speed, tilt: POSE.booting[key] });
+  }
   private addBasic<T extends THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>>(m: T): T {
     this.basics.push(m);
     return m;
   }
-  private addLine(l: THREE.LineLoop | THREE.LineSegments, speed: number): void {
+  private addLine(l: THREE.LineLoop | THREE.LineSegments, speed: number, z: number): void {
     this.lines.push(l);
-    this.root.add(l);
+    this.put(l, z);
     if (speed) this.spins.push({ obj: l, speed });
   }
-  private addDash(d: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>, speed: number): void {
+  private addDash(d: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>, speed: number, z: number): void {
     this.dashes.push(d);
-    this.root.add(d);
+    this.put(d, z);
     this.spins.push({ obj: d, speed });
-  }
-  private addSpin(g: THREE.Group, speed: number): void {
-    this.root.add(g);
-    this.spins.push({ obj: g, speed });
   }
 
   // ---- public API --------------------------------------------------------------------------
@@ -406,13 +505,36 @@ export class ReactorScene {
       this.loop();
     } else cancelAnimationFrame(this.raf);
   }
-  /** Wake flash: brackets kick outwards and the core blinks once. */
+  /** Wake flash: brackets kick outwards, the core blinks once and a ring runs out from it. */
   pulse(): void {
     this.flash = 1;
+    if (this.fx.energy) this.ripples.spawn(0.4, 2.45, 0.6, 0.9);
+  }
+  /** The reactor has just landed in a new layout: a softer kick and one ring. */
+  land(): void {
+    this.flash = Math.max(this.flash, 0.6);
+    if (this.fx.energy) this.ripples.spawn(1.0, 2.5, 0.55, 0.8);
   }
   /** Mode switch: the rings spin up and the bars flare for about a second (no brightness flash). */
   surge(): void {
     this.boost = 1;
+  }
+  /** Which optional effects are on. Depth blends in and out over a moment; the energy effects simply stop. */
+  setFx(fx: SceneFx): void {
+    this.fx = { ...fx };
+  }
+  /** A constant lean (−1..1 each way; x right, y up) — the docked reactor turns a little towards the middle of the screen. */
+  setLean(x: number, y: number): void {
+    this.lean.set(x * 7 * RAD, y * 7 * RAD);
+  }
+  /** Where the mouse is relative to the reactor (−1..1; x right, y up): it turns a little towards it. */
+  setPointer(x: number, y: number): void {
+    this.ptrTarget.set(Math.max(-1, Math.min(1, x)) * 9 * RAD, Math.max(-1, Math.min(1, y)) * 9 * RAD);
+  }
+  /** In flight: bank into the direction of travel (screen direction dx, dy; `amount` 0..1). Takes effect with the next frame. */
+  setBank(dx: number, dy: number, amount: number): void {
+    const l = Math.hypot(dx, dy) || 1;
+    this.bank.set((dx / l) * amount * 30 * RAD, (-dy / l) * amount * 30 * RAD);
   }
   /** Start a mode-switch flight: pin the canvas to `side` CSS px (the larger of the reactor's old and new sizes; it
    *  stays centred on its grid cell) and draw the reactor at `zoom` × that size — redrawn before this returns, so the
@@ -432,6 +554,7 @@ export class ReactorScene {
     if (!this.pinned) return;
     this.pinned = false;
     this.zoom = 1;
+    this.bank.set(0, 0);
     this.onFrame = null;
     this.canvas.style.width = this.canvas.style.height = "";
     this.resize(true);
@@ -451,9 +574,6 @@ export class ReactorScene {
       this.renderer.setSize(side, side, false);
       this.composer.setSize(side, side);
       this.camera.aspect = 1;
-      const fit = 2.72; // outermost arc 2.214 + caps + room for the bloom to fade before the canvas edge (else a visible square)
-      const vfov = (this.camera.fov * Math.PI) / 180;
-      this.camera.position.z = fit / Math.tan(vfov / 2);
       this.camera.updateProjectionMatrix();
       redraw = true; // setSize() cleared the buffer: draw now, not at the next rAF (see the header comment)
     }
@@ -481,6 +601,41 @@ export class ReactorScene {
     this.frame(0);
   }
 
+  /** Where everything stands in space for this frame: the layers' depths, the gimbals' tilts, the whole rig's lean. */
+  private orient(dt: number, st: JarvisState): void {
+    const ease = 1 - Math.exp(-dt * 2.4);
+    this.depth += ((this.fx.depth ? 1 : 0) - this.depth) * (1 - Math.exp(-dt * 3.5));
+    const d = this.depth < 0.002 ? 0 : this.depth;
+    const target = POSE[st];
+    const pose = this.pose;
+    pose.wobble += (target.wobble - pose.wobble) * ease;
+    pose.rate += (target.rate - pose.rate) * ease;
+    this.precess += dt * pose.rate;
+    this.ptr.lerp(this.ptrTarget, 1 - Math.exp(-dt * 5));
+
+    for (const l of this.layers) {
+      l.g.position.z = l.z * d;
+      l.g.scale.setScalar((CAM_D - l.z * d) / CAM_D);
+    }
+    for (const gm of this.gimbals) {
+      gm.tilt += (target[gm.key] - gm.tilt) * ease;
+      const extra = gm.key === "brackets" ? this.speech * 9 : 0; // the brackets rock with his voice
+      const a = gm.phase + this.precess * gm.speed;
+      gm.g.quaternion.setFromAxisAngle(this.axis.set(Math.cos(a), Math.sin(a), 0), (gm.tilt + extra) * RAD * d);
+    }
+    for (const s of this.satellites) s.orbit.quaternion.setFromAxisAngle(this.axis.set(Math.cos(s.node), Math.sin(s.node), 0), s.incl * d);
+
+    // the rig: wobble about a slowly circling axis, then the lean / pointer / flight bank (all small angles)
+    const w = this.precess * 0.6;
+    this.quat.setFromAxisAngle(this.axis.set(Math.cos(w), Math.sin(w), 0), pose.wobble * RAD * d);
+    this.euler.set(-(this.lean.y + this.ptr.y + this.bank.y) * d, (this.lean.x + this.ptr.x + this.bank.x) * d, 0);
+    this.rig.quaternion.setFromEuler(this.euler).multiply(this.quat);
+
+    // depth cue: what tilts away from the viewer dims a little (basic and line materials only; additive on black)
+    this.fog.near = CAM_D - 0.2;
+    this.fog.far = CAM_D + 0.2 + 3.8 / Math.max(d, 0.01);
+  }
+
   /** Advance the animation by `dt` seconds and draw. */
   private frame(dt: number): void {
     const t = this.clock.elapsedTime;
@@ -505,6 +660,7 @@ export class ReactorScene {
     // in flight the reactor is drawn smaller than its (pinned) canvas — see beginFlight()
     this.root.scale.setScalar(this.zoom);
     this.alphaPass.uniforms.uZoom.value = this.zoom;
+    this.orient(dt, st);
 
     // rotations
     this.spin += dt * speedMul;
@@ -538,6 +694,22 @@ export class ReactorScene {
     // brackets breathe (not flash) with the voice
     this.brackets.scale.setScalar(1 + 0.05 * energy + (listening ? 0.04 : 0) + this.flash * 0.08);
 
+    // --- energy: particles into the core while he thinks; arcs and outgoing ripples with his voice, incoming with yours
+    const on = this.fx.energy;
+    this.renderer.getDrawingBufferSize(this.size);
+    const px = this.size.y * this.zoom; // how many pixels tall the reactor is drawn
+    this.vortex.update(dt, t, on && thinking ? 1 : on && st === "booting" ? 0.3 : 0, c, px / (2 * Math.tan(FOV * RAD * 0.5)), Math.min(1, Math.max(0.28, px / 1050)));
+    this.coreBolts.update(dt, on && speaking ? this.speech : 0, c);
+    this.ringBolts.update(dt, on && speaking ? this.speech : 0, c);
+    const loud = speaking ? this.speech > 0.3 : listening && this.mic > 0.34;
+    if (on && loud && !this.wasLoud && now - this.rippleAt > 230) {
+      this.rippleAt = now;
+      if (speaking) this.ripples.spawn(0.5, 2.4, 0.9, 0.5 + 0.4 * this.speech);
+      else this.ripples.spawn(2.3, 0.55, 0.7, 0.55);
+    }
+    this.wasLoud = loud;
+    this.ripples.update(dt, c);
+
     // --- bars: length per bar from the spectrum (speaking / listening) or a state animation
     const outFresh = now - this.lastSpectrum.out < 400;
     const micFresh = now - this.lastSpectrum.mic < 600;
@@ -570,10 +742,10 @@ export class ReactorScene {
       // mode switch: one bright lobe sweeps round the ring while the reactor flies
       if (surge > 0) target += surge * 0.3 * Math.pow(Math.max(0, Math.sin(ang - t * 9)), 4);
       this.barLen[i] = smooth(this.barLen[i], target, 0.55, 0.11);
-      this.quat.setFromAxisAngle(this.zAxis, ang - Math.PI / 2);
+      this.quat2.setFromAxisAngle(this.zAxis, ang - Math.PI / 2);
       this.vec.set(Math.cos(ang) * BAR_R0, Math.sin(ang) * BAR_R0, 0);
       this.scl.set(0.02, this.barLen[i], 1);
-      this.mat4.compose(this.vec, this.quat, this.scl);
+      this.mat4.compose(this.vec, this.quat2, this.scl);
       this.bars.setMatrixAt(i, this.mat4);
     }
     this.bars.instanceMatrix.needsUpdate = true;

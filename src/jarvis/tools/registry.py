@@ -96,9 +96,10 @@ class ToolRegistry:
         summary: str | None = None,
         confirm_prompt: str | None = None,
         speak_result: bool = False,
+        extra_params: dict[str, tuple[Any, Any]] | None = None,
     ) -> Any:
         def deco(f: Callable[..., Any]) -> Callable[..., Any]:
-            spec = build_spec(f, name=name, summary=summary, confirm_prompt=confirm_prompt, speak_result=speak_result)
+            spec = build_spec(f, name=name, summary=summary, confirm_prompt=confirm_prompt, speak_result=speak_result, extra_params=extra_params)
             self.register(spec)
             return f
 
@@ -205,16 +206,20 @@ def build_spec(
     summary: str | None = None,
     confirm_prompt: str | None = None,
     speak_result: bool = False,
+    extra_params: dict[str, tuple[Any, Any]] | None = None,
 ) -> ToolSpec:
+    """`extra_params`: arguments that are not in the function's signature but generated from data — {name: (type,
+    Field)}; the function receives them through its `**kwargs` (hud_settings gets one per entry of jarvis/options.py)."""
     sig = inspect.signature(fn)
     hints = get_type_hints(fn, include_extras=True)
     fields: dict[str, Any] = {}
     for pname, p in sig.parameters.items():
-        if pname in ("self", "cls"):
+        if pname in ("self", "cls") or p.kind is inspect.Parameter.VAR_KEYWORD:
             continue
         ann = hints.get(pname, str)
         default = ... if p.default is inspect.Parameter.empty else p.default
         fields[pname] = (ann, default)
+    fields.update(extra_params or {})
     params_model = create_model(f"{fn.__name__}_params", **fields)  # type: ignore[call-overload]
     doc = inspect.getdoc(fn) or fn.__name__.replace("_", " ")
     return ToolSpec(
