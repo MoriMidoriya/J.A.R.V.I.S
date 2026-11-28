@@ -16,7 +16,20 @@
  *  Light level still pulses, but gently: bloom 0.33→0.55, halo 0.10→0.32, core brightness ×1→×1.6. Everything is
  *  additive glow on black, so the final ShaderPass turns brightness into alpha (transparent window, see D17).
  *
- *  Public API: setState(), setSpeechLevel(), setMicLevel(), setSpectrum(), setVisible(), pulse(); resize is automatic.
+ *  Public API: setState(), setSpeechLevel(), setMicLevel(), setSpectrum(), setVisible(), pulse(), surge(), and for the
+ *  mode-switch flight beginFlight() / setZoom() / endFlight() / onFrame.
+ *
+ *  The canvas is always a square (CSS: the largest one that fits its grid cell, centred) — the reactor is a circle, so
+ *  nothing is lost. Resizing is automatic and never shows an empty frame: the drawing buffer is re-rendered in the same
+ *  task that resizes it (a ResizeObserver runs *after* that frame's requestAnimationFrame callbacks, so waiting for the
+ *  next rAF used to paint one blank canvas — the reactor blinked whenever the layout changed).
+ *
+ *  Flying between layouts (transitions.ts): the reactor is never scaled as a bitmap. For the flight the canvas is pinned
+ *  to the larger of its two sizes and the *scene* is zoomed inside it, so every frame is drawn natively — 1-px lines and
+ *  the bloom keep their pixel size the whole way, and the picture is identical to the resting one at both ends (a CSS
+ *  scale made the big render look thin and faint when shrunk, then pop to the small render on landing). The soft
+ *  circular fade that keeps the bloom away from the canvas edge is part of the last shader pass for the same reason: it
+ *  shrinks and grows with the reactor.
  */
 
 import * as THREE from "three";
@@ -32,14 +45,17 @@ import type { JarvisState } from "./ws";
  *  The lower threshold (0.075, measured after the sRGB OutputPass) cuts the faint bloom haze that otherwise tints the
  *  whole canvas and shows up as a ghost square over the desktop. */
 const ALPHA_FROM_LUMA = {
-  uniforms: { tDiffuse: { value: null as THREE.Texture | null } },
+  uniforms: { tDiffuse: { value: null as THREE.Texture | null }, uZoom: { value: 1 } },
   vertexShader: /* glsl */ `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
   fragmentShader: /* glsl */ `
-    uniform sampler2D tDiffuse; varying vec2 vUv;
+    uniform sampler2D tDiffuse; uniform float uZoom; varying vec2 vUv;
     void main() {
       vec4 c = texture2D(tDiffuse, vUv);
       float m = max(c.r, max(c.g, c.b));
       float a = clamp(m, 0.0, 1.0) * smoothstep(0.075, 0.2, m);
+      // circular fade: the bloom is gone before the edge of the (zoomed) reactor, so no square ever shows on the desktop
+      float r = length(vUv - 0.5) * 2.0 / uZoom;
+      a *= clamp((0.99 - r) / 0.17, 0.0, 1.0);
       gl_FragColor = vec4(m > 0.002 ? min(c.rgb / m, vec3(1.0)) : vec3(0.0), a);
     }`,
 };
@@ -241,6 +257,17 @@ export class ReactorScene {
   private raf = 0;
   private spin = 0;
   private flash = 0;
+  private boost = 0; // mode-switch surge: rings spin up and the bars flare while the reactor is in flight
+  private side = 0; // current CSS size of the (square) canvas
+  private pinned = false; // in flight: the canvas size is set by beginFlight(), not by the layout
+  private zoom = 1; // in flight: the reactor is drawn at this fraction of the canvas
+  private alphaPass: ShaderPass;
+  /** Called at the start of every drawn frame, before drawing: whatever it changes (the zoom here, the canvas's CSS
+   *  position in transitions.ts) is shown by that very frame, so position and size can never be one frame apart. */
+  onFrame: ((now: number) => void) | null = null;
+  /** Draw every other frame (~30 fps). For the resting, dimmed corner HUD; ignored while a flight is on. */
+  lowPower = false;
+  private skipped = false;
   private mat4 = new THREE.Matrix4();
   private quat = new THREE.Quaternion();
   private vec = new THREE.Vector3();
@@ -324,10 +351,11 @@ export class ReactorScene {
     this.bloom = new UnrealBloomPass(new THREE.Vector2(512, 512), 0.35, 0.5, 0.28);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
-    this.composer.addPass(new ShaderPass(ALPHA_FROM_LUMA));
+    this.alphaPass = new ShaderPass(ALPHA_FROM_LUMA);
+    this.composer.addPass(this.alphaPass);
 
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement ?? document.body);
-    this.resize();
+    this.resize(true);
     document.addEventListener("visibilitychange", () => this.setVisible(!document.hidden));
     this.loop();
   }
@@ -382,19 +410,54 @@ export class ReactorScene {
   pulse(): void {
     this.flash = 1;
   }
+  /** Mode switch: the rings spin up and the bars flare for about a second (no brightness flash). */
+  surge(): void {
+    this.boost = 1;
+  }
+  /** Start a mode-switch flight: pin the canvas to `side` CSS px (the larger of the reactor's old and new sizes; it
+   *  stays centred on its grid cell) and draw the reactor at `zoom` × that size — redrawn before this returns, so the
+   *  frame that shows the new layout already shows the reactor exactly as big as it was in the old one. */
+  beginFlight(side: number, zoom: number): void {
+    this.pinned = true;
+    this.zoom = zoom;
+    this.canvas.style.width = this.canvas.style.height = `${side}px`;
+    this.setSide(Math.max(1, Math.round(side)));
+  }
+  /** In flight: the reactor's size as a fraction of the pinned canvas. Takes effect with the next drawn frame. */
+  setZoom(zoom: number): void {
+    this.zoom = zoom;
+  }
+  /** The flight is over: the layout sizes the canvas again and the reactor fills it (redrawn before this returns). */
+  endFlight(): void {
+    if (!this.pinned) return;
+    this.pinned = false;
+    this.zoom = 1;
+    this.onFrame = null;
+    this.canvas.style.width = this.canvas.style.height = "";
+    this.resize(true);
+  }
 
   // ---- internals ---------------------------------------------------------------------------
-  private resize(): void {
+  private resize(redraw = false): void {
+    if (this.pinned) return; // in flight the size is ours, not the layout's
     const el = this.canvas.parentElement ?? document.body;
-    const w = Math.max(1, el.clientWidth);
-    const h = Math.max(1, el.clientHeight);
-    this.renderer.setSize(w, h, false);
-    this.composer.setSize(w, h);
-    this.camera.aspect = w / h;
-    const fit = 2.72; // outermost arc 2.214 + caps + room for the bloom to fade before the canvas edge (else a visible square)
-    const vfov = (this.camera.fov * Math.PI) / 180;
-    this.camera.position.z = Math.max(fit / Math.tan(vfov / 2), fit / (Math.tan(vfov / 2) * this.camera.aspect));
-    this.camera.updateProjectionMatrix();
+    this.setSide(Math.max(1, Math.min(el.clientWidth, el.clientHeight)), redraw); // the canvas is the largest centred square
+  }
+
+  /** Size the drawing buffer for a canvas of `side` CSS px and draw at once (or just draw, if only the zoom changed). */
+  private setSide(side: number, redraw = true): void {
+    if (side !== this.side) {
+      this.side = side;
+      this.renderer.setSize(side, side, false);
+      this.composer.setSize(side, side);
+      this.camera.aspect = 1;
+      const fit = 2.72; // outermost arc 2.214 + caps + room for the bloom to fade before the canvas edge (else a visible square)
+      const vfov = (this.camera.fov * Math.PI) / 180;
+      this.camera.position.z = fit / Math.tan(vfov / 2);
+      this.camera.updateProjectionMatrix();
+      redraw = true; // setSize() cleared the buffer: draw now, not at the next rAF (see the header comment)
+    }
+    if (redraw) this.draw();
   }
 
   /** Band value at position s∈[0,1] along one mirrored half (0 = bottom/low, 1 = top/high), linear interpolation. */
@@ -408,7 +471,18 @@ export class ReactorScene {
   private loop = (): void => {
     if (!this.visible) return;
     this.raf = requestAnimationFrame(this.loop);
-    const dt = Math.min(this.clock.getDelta(), 0.05);
+    if (this.lowPower && !this.pinned && (this.skipped = !this.skipped)) return;
+    this.onFrame?.(performance.now());
+    this.frame(Math.min(this.clock.getDelta(), 0.05));
+  };
+
+  /** Redraw the current instant (after a resize or a zoom change) without advancing anything. */
+  private draw(): void {
+    this.frame(0);
+  }
+
+  /** Advance the animation by `dt` seconds and draw. */
+  private frame(dt: number): void {
     const t = this.clock.elapsedTime;
     const st = this.state;
     const listening = st === "listening" || st === "confirming";
@@ -420,11 +494,17 @@ export class ReactorScene {
     this.speech = smooth(this.speech, speaking ? this.speechTarget : 0, 0.5, 0.1);
     this.mic = smooth(this.mic, listening ? this.micTarget : 0, 0.5, 0.12);
     this.flash = Math.max(0, this.flash - dt * 1.6);
-    this.color.lerp(this.targetColor, 0.07);
+    this.boost = Math.max(0, this.boost - dt * 1.1);
+    if (dt > 0) this.color.lerp(this.targetColor, 0.07);
+    const surge = this.boost * this.boost * (3 - 2 * this.boost); // eased 1 → 0
 
     // one scalar "energy" for the gentle light pulse
-    const energy = Math.min(1, Math.max(this.speech, this.mic * 0.6, thinking ? 0.2 + 0.1 * Math.sin(t * 6) : 0) + this.flash * 0.8);
-    const speedMul = (st === "error" ? 0.15 : st === "booting" ? 0.5 : listening ? 1.7 : thinking ? 3.4 : speaking ? 1.25 : 1) * (1 + this.flash * 2);
+    const energy = Math.min(1, Math.max(this.speech, this.mic * 0.6, thinking ? 0.2 + 0.1 * Math.sin(t * 6) : 0) + this.flash * 0.8 + surge * 0.25);
+    const speedMul = (st === "error" ? 0.15 : st === "booting" ? 0.5 : listening ? 1.7 : thinking ? 3.4 : speaking ? 1.25 : 1) * (1 + this.flash * 2 + surge * 3.5);
+
+    // in flight the reactor is drawn smaller than its (pinned) canvas — see beginFlight()
+    this.root.scale.setScalar(this.zoom);
+    this.alphaPass.uniforms.uZoom.value = this.zoom;
 
     // rotations
     this.spin += dt * speedMul;
@@ -487,6 +567,8 @@ export class ReactorScene {
         // idle: a slow wave travels around the ring so it reads as alive without flashing
         target = BAR_MIN + 0.05 * (0.5 + 0.5 * Math.sin(t * 1.4 - ang * 3)) + this.flash * 0.25 * seed;
       }
+      // mode switch: one bright lobe sweeps round the ring while the reactor flies
+      if (surge > 0) target += surge * 0.3 * Math.pow(Math.max(0, Math.sin(ang - t * 9)), 4);
       this.barLen[i] = smooth(this.barLen[i], target, 0.55, 0.11);
       this.quat.setFromAxisAngle(this.zAxis, ang - Math.PI / 2);
       this.vec.set(Math.cos(ang) * BAR_R0, Math.sin(ang) * BAR_R0, 0);
@@ -499,5 +581,5 @@ export class ReactorScene {
     // light level: mild
     this.bloom.strength = 0.33 + 0.22 * energy;
     this.composer.render();
-  };
+  }
 }

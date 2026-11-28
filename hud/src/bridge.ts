@@ -12,7 +12,8 @@ type Raw = {
   quit(): void;
   setState(state: string): void;
   applyPrefs(prefsJson: string): void;
-  beginDrag(): void;
+  release(): void;
+  settle(x: number, y: number, w: number, h: number, seq: number): void;
 };
 
 function raw(): Raw | null {
@@ -55,7 +56,13 @@ export const bridge = {
   applyPrefs(prefs: unknown): void {
     raw()?.applyPrefs(JSON.stringify(prefs));
   },
-  beginDrag(): void {
-    raw()?.beginDrag();
+  /** The HUD is about to move (a layout animation, a drag): the window lifts its mask and shows the whole viewport. */
+  release(): void {
+    raw()?.release();
+  },
+  /** The HUD is at rest in this box (CSS px): the window masks itself down to it. `seq` = the last mode switch the
+   *  window asked for that this page has seen — it ignores a report that is older than its latest request. */
+  settle(x: number, y: number, w: number, h: number, seq: number): void {
+    raw()?.settle(x, y, w, h, seq);
   },
 };

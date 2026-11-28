@@ -5,7 +5,7 @@ export type JarvisState = "booting" | "idle" | "listening" | "thinking" | "speak
 // Mirrors src/jarvis/events.py (pydantic models serialised with model_dump).
 export type Mode = "compact" | "panel" | "cinematic";
 export type Corner = "bottom-right" | "bottom-left" | "top-right" | "top-left";
-export type TileKind = "wave" | "spectrum" | "system" | "radar" | "clock" | "globe" | "pipeline";
+export type TileKind = "wave" | "spectrum" | "system" | "radar" | "clock" | "globe" | "load" | "hardware" | "pipeline";
 
 /** User preferences (mirrors UICfg's UI_PREF_KEYS in config.py; persisted by the backend in data/ui.json). */
 export type UiPrefs = {
@@ -25,16 +25,28 @@ export type UiPrefs = {
 
 export type UiCommand = { type: "ui.command"; action: "show" | "hide" | "mode" | "shutdown"; mode: Mode | null };
 
+/** Every 2 s (jarvis/sysstats.py). null / empty = the machine cannot report it; older backends omit the newer fields. */
 export type SystemStats = {
   type: "system.stats";
   cpu_pct: number;
+  cpu_cores?: number[];
+  cpu_temp_c?: number | null;
   mem_pct: number;
+  mem_used_gb?: number | null;
+  mem_total_gb?: number | null;
+  gpu_name?: string | null;
+  gpu_pct?: number | null;
+  gpu_temp_c?: number | null;
+  gpu_power_w?: number | null;
   vram_used_gb: number | null;
   vram_total_gb: number | null;
   net_up_kbps: number;
   net_down_kbps: number;
   battery_pct: number | null;
   plugged: boolean | null;
+  disks?: { name: string; used_pct: number; free_gb: number; total_gb: number }[];
+  uptime_s?: number | null;
+  procs?: number | null;
 };
 
 export type ServerEvent =

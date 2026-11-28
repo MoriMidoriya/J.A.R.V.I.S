@@ -4,14 +4,17 @@
      corner    corner-bottom-right | corner-bottom-left | corner-top-right | corner-top-left   (ui.corner)
      attention engaged | resting                   (compact: resting = dimmed, conversation folded away)
      prefs     no-widgets, no-convo, no-status, no-scanlines   (+ .tile.off for individual instruments)
-     misc      pre-boot (boot sequence running), switching (mode animation), settings-open,
+     misc      pre-boot (boot sequence running), warming (first frames after load, see below), switching (a layout
+               animation is running), leaving (its first part: the old layout is being taken apart), dragging,
+               away (the window is about to be hidden, or was just shown: everything is faded out), settings-open,
                bg (opaque background for browser dev)
    Layout is one CSS grid with named areas; each mode re-arranges the same elements.
 
-   Docking: compact and panel are fixed-size boxes (= the Qt window's size, ui/window.py SIZES) pinned to the chosen
-   corner with --dock-margin. When the viewport is exactly that size the box fills it; when it is larger (the window
-   grows to the full screen during a mode switch, or a browser tab) the box stays in the corner — so the window can
-   change size without anything on screen moving. */
+   Docking: the viewport is always the whole screen — the Qt window never changes size (ui/window.py); at rest it is
+   merely masked down to the HUD box, and unmasked while something moves. Compact and panel are fixed-size boxes
+   (ui/window.py SIZES must match) pinned to the chosen corner with --dock-margin; cinematic fills the viewport. So a
+   mode switch is one page animating inside one unchanging window. Everything that belongs to the HUD therefore has to
+   live inside the box (#hud, #boot): anything positioned against the viewport would be masked away. */
 
 :root {
   --cyan: #34e4f5;
@@ -56,26 +59,39 @@ body.cinematic #vignette { opacity: 1; }
   padding: 18px 20px;
   pointer-events: none;
   border: 1px solid transparent;
-  transition: background-color 0.5s ease, border-color 0.5s ease;
+  transition: background-color 0.5s ease, border-color 0.5s ease, opacity 0.28s ease;
 }
+/* Hiding and showing the window (ui/window.py): the HUD fades out before the window goes, and back in after it returns. */
+body.away #hud, body.away #boot { opacity: 0; }
+body.away.cinematic { background-color: transparent; transition-duration: 0.28s; }
+body.away #vignette, body.away #scanlines { opacity: 0; transition-duration: 0.28s; }
 #hud > * { pointer-events: auto; min-width: 0; min-height: 0; transition: opacity 0.5s ease; }
 body.pre-boot #hud > :not(#reactor) { opacity: 0; }
 
-/* docked boxes (see header comment) */
-body.compact #hud { --w: var(--compact-w); --h: var(--compact-h); }
-body.panel #hud { --w: var(--panel-w); --h: var(--panel-h); }
-body:not(.cinematic) #hud { inset: auto; width: min(var(--w), 100vw); height: min(var(--h), 100vh); }
-body:not(.cinematic).corner-bottom-right #hud, body:not(.cinematic).corner-top-right #hud { right: clamp(0px, calc(100vw - var(--w)), var(--dock-margin)); }
-body:not(.cinematic).corner-bottom-left #hud, body:not(.cinematic).corner-top-left #hud { left: clamp(0px, calc(100vw - var(--w)), var(--dock-margin)); }
-body:not(.cinematic).corner-bottom-right #hud, body:not(.cinematic).corner-bottom-left #hud { bottom: clamp(0px, calc(100vh - var(--h)), var(--dock-margin)); }
-body:not(.cinematic).corner-top-right #hud, body:not(.cinematic).corner-top-left #hud { top: clamp(0px, calc(100vh - var(--h)), var(--dock-margin)); }
+/* docked boxes (see header comment): the HUD itself and the boot read-out that sits on top of it */
+body.compact { --w: var(--compact-w); --h: var(--compact-h); }
+body.panel { --w: var(--panel-w); --h: var(--panel-h); }
+body:not(.cinematic) :is(#hud, #boot) { inset: auto; width: min(var(--w), 100vw); height: min(var(--h), 100vh); }
+body:not(.cinematic):is(.corner-bottom-right, .corner-top-right) :is(#hud, #boot) { right: clamp(0px, calc(100vw - var(--w)), var(--dock-margin)); }
+body:not(.cinematic):is(.corner-bottom-left, .corner-top-left) :is(#hud, #boot) { left: clamp(0px, calc(100vw - var(--w)), var(--dock-margin)); }
+body:not(.cinematic):is(.corner-bottom-right, .corner-bottom-left) :is(#hud, #boot) { bottom: clamp(0px, calc(100vh - var(--h)), var(--dock-margin)); }
+body:not(.cinematic):is(.corner-top-right, .corner-top-left) :is(#hud, #boot) { top: clamp(0px, calc(100vh - var(--h)), var(--dock-margin)); }
+/* the panel can be dragged away from its corner by the header (main.ts); it snaps back when the mode or corner changes */
+body.panel :is(#hud, #boot) { translate: var(--drag-x, 0px) var(--drag-y, 0px); }
+/* first part of a layout change: the panel's frame goes with its contents instead of jumping to the new box's shape */
+body.leaving #hud { background-color: transparent; border-color: transparent; transition-duration: 0.18s; }
+body.leaving #hud::before, body.leaving #hud::after { opacity: 0; }
 
-#reactor { grid-area: reactor; position: relative; transition: opacity 0.8s ease; transform-origin: 0 0; } /* origin: FLIP math in transitions.ts */
-/* circular mask: the bloom fades out before the canvas edge, so no square ever shows against the desktop */
+/* The reactor's grid cell is a size container, and the canvas is the largest *square* that fits it, centred: the reactor
+   is a circle, so whatever the cell's shape (250² in the corner, 518×330 in the panel, ~1000×760 full screen) it looks
+   the same. During a mode switch the cell is moved by a transform and the canvas is pinned to an explicit size
+   (transitions.ts, scene.ts); the fade that keeps the bloom from showing the canvas's square outline is in the scene's
+   last shader pass. */
+#reactor { grid-area: reactor; position: relative; container-type: size; transition: opacity 0.8s ease; }
 #scene {
-  position: absolute; inset: 0; width: 100%; height: 100%; display: block;
-  -webkit-mask-image: radial-gradient(circle closest-side, #000 82%, transparent 99%);
-  mask-image: radial-gradient(circle closest-side, #000 82%, transparent 99%);
+  position: absolute; left: 50%; top: 50%; display: block;
+  width: min(100cqw, 100cqh); height: min(100cqw, 100cqh);
+  transform: translate(-50%, -50%);
 }
 
 /* ---------- header ---------- */
@@ -101,7 +117,7 @@ body.text-only #text-badge { display: inline-block; }
 #text-badge::before { content: "TEXT ONLY"; }
 body.compact.text-only.no-status #head { visibility: visible; } /* keep the badge even when the status word is off… */
 body.compact.text-only.no-status #state-dot, body.compact.text-only.no-status #state-text { display: none; } /* …by hiding just the word */
-body.panel #head { cursor: move; } /* drag the window by its header (bridge.beginDrag) */
+body.panel #head { cursor: move; touch-action: none; } /* drag the panel by its header (main.ts) */
 body.panel #head .hbtn { cursor: pointer; }
 
 /* ---------- instrument tiles ---------- */
@@ -116,7 +132,18 @@ body.panel #head .hbtn { cursor: pointer; }
 .tile.bare .lbl { top: 11px; left: auto; right: 0; }
 #t-wave { grid-area: wave; } #t-radar { grid-area: radar; } #t-clock { grid-area: clock; }
 #t-system { grid-area: system; } #t-spectrum { grid-area: spectrum; } #t-globe { grid-area: globe; } #t-pipeline { grid-area: pipeline; }
+#t-load { grid-area: load; } #t-hardware { grid-area: hardware; }
 .tile.off, body.no-widgets .tile { display: none !important; } /* switched off in settings (main.ts layoutTiles) */
+/* Warm-up (main.ts, once, for the first frames after load): whatever only the full interface shows — the instruments,
+   the vignette, the scanlines — is drawn at 1 % opacity while the boot read-out is still scrolling. Drawing something
+   for the first time costs the GPU far more than drawing it again (shaders are compiled on first use); without this
+   the first switch to the full interface stalled for a good 100 ms just as the reactor took off. */
+body.warming.compact .tile, body.warming .tile.off {
+  display: block !important; position: absolute; left: 0; top: 0; width: 300px; height: 190px;
+  opacity: 0.01 !important; pointer-events: none;
+}
+body.warming #vignette { opacity: 0.01; transition: none; }
+body.warming:not(.no-scanlines) #scanlines { opacity: 0.01; transition: none; }
 
 /* ---------- conversation ---------- */
 #convo { grid-area: convo; display: flex; flex-direction: column; justify-content: flex-end; min-height: 0; }
@@ -174,12 +201,12 @@ body.panel #head .hbtn { cursor: pointer; }
 
 /* ---------- image drop ---------- */
 #drop-hint {
-  position: fixed; inset: 0; display: grid; place-items: center;
+  position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; text-align: center;
   font-size: 20px; letter-spacing: 0.3em; text-transform: uppercase; color: var(--amber);
   background: rgba(255, 182, 72, 0.06); border: 2px dashed var(--amber);
   pointer-events: none;
 }
-#image-preview { position: fixed; right: 20px; bottom: 84px; width: 120px; overflow: hidden; border: 1px solid var(--amber); box-shadow: 0 0 20px rgba(255, 182, 72, 0.3); }
+#image-preview { position: absolute; right: 20px; bottom: 84px; z-index: 3; width: 120px; overflow: hidden; border: 1px solid var(--amber); box-shadow: 0 0 20px rgba(255, 182, 72, 0.3); }
 #image-preview img { display: block; width: 100%; }
 #image-clear { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; border-radius: 50%; border: none; background: rgba(0, 0, 0, 0.6); color: #fff; cursor: pointer; }
 
@@ -192,8 +219,16 @@ body.panel #head .hbtn { cursor: pointer; }
 #boot.done { opacity: 0; }
 .boot-lines { display: flex; flex-direction: column; gap: 4px; min-width: 300px; }
 .boot-lines div { opacity: 0; animation: rise 0.3s ease-out forwards; }
-body.compact #boot { place-items: end center; padding-bottom: 6px; font-size: 10px; }
-body.compact .boot-lines { min-width: 0; align-items: center; }
+/* in the corner the read-out sits beside the reactor, level with it — where the conversation unfolds later */
+body.compact #boot {
+  --beside: calc(var(--reactor-size) + 34px);                   /* past the reactor */
+  --level: calc(36px + var(--reactor-size) / 2 - 52px);         /* centred on it (the block is ~104 px tall) */
+  place-items: end end; padding: 0 var(--beside) var(--level) 12px; font-size: 10px;
+}
+body.compact:is(.corner-bottom-left, .corner-top-left) #boot { justify-items: start; padding-left: var(--beside); padding-right: 12px; }
+body.compact:is(.corner-top-left, .corner-top-right) #boot { align-items: start; padding-top: calc(var(--level) - 26px); padding-bottom: 0; }
+body.compact .boot-lines { min-width: 0; align-items: flex-end; text-align: right; }
+body.compact:is(.corner-bottom-left, .corner-top-left) .boot-lines { align-items: flex-start; text-align: left; }
 
 /* ---------- scanlines (cinematic only) ---------- */
 #scanlines {
@@ -339,16 +374,18 @@ body.panel #hud {
   border-color: var(--line);
   backdrop-filter: blur(10px);
 }
-body.panel #hud::before, body.panel #hud::after { content: ""; position: absolute; width: 14px; height: 14px; pointer-events: none; }
+body.panel #hud::before, body.panel #hud::after { content: ""; position: absolute; width: 14px; height: 14px; pointer-events: none; transition: opacity 0.18s ease; }
 body.panel #hud::before { top: -1px; left: -1px; border-top: 2px solid var(--accent); border-left: 2px solid var(--accent); }
 body.panel #hud::after { bottom: -1px; right: -1px; border-bottom: 2px solid var(--accent); border-right: 2px solid var(--accent); }
 /* the enabled instruments auto-flow into row 3 in this order; main.ts shows at most three (PANEL_MAX_TILES) */
-body.panel #t-wave, body.panel #t-spectrum, body.panel #t-system, body.panel #t-radar, body.panel #t-clock, body.panel #t-globe, body.panel #t-pipeline { grid-area: auto; grid-row: 3; height: 118px; }
+body.panel :is(#t-wave, #t-spectrum, #t-system, #t-radar, #t-clock, #t-globe, #t-load, #t-hardware, #t-pipeline) { grid-area: auto; grid-row: 3; height: 118px; } /* ids: must outrank the grid-area rules above */
 body.panel #t-wave { order: 1; } body.panel #t-spectrum { order: 2; } body.panel #t-system { order: 3; } body.panel #t-radar { order: 4; }
-body.panel #t-clock { order: 5; } body.panel #t-globe { order: 6; } body.panel #t-pipeline { order: 7; }
+body.panel #t-clock { order: 5; } body.panel #t-globe { order: 6; } body.panel #t-load { order: 7; } body.panel #t-hardware { order: 8; }
+body.panel #t-pipeline { order: 9; }
 
 /* ======================================================================================
-   CINEMATIC — full screen, dimmed desktop, instruments either side of the reactor. */
+   CINEMATIC — full screen, dimmed desktop, a column of four instruments either side of the reactor; the pipeline
+   ruler, the conversation and the input sit below the reactor, between the two taller bottom instruments. */
 body.cinematic #hud {
   padding: 22px 28px;
   grid-template-columns: 300px minmax(0, 1fr) 300px;
@@ -358,9 +395,9 @@ body.cinematic #hud {
     "wave reactor system"
     "radar reactor spectrum"
     "clock reactor globe"
-    ". pipeline ."
-    "convo convo convo"
-    "foot foot foot";
+    "load pipeline hardware"
+    "load convo hardware"
+    "load foot hardware";
   gap: 14px 22px;
 }
 body.cinematic .brand { font-size: 20px; }

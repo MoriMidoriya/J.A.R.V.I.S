@@ -91,10 +91,12 @@ ui:
   tiles:                         # individual instruments (panel shows the first three enabled; cinematic all)
     wave: true                   # AUDIO I/O
     spectrum: true
-    system: true                 # CPU / MEM / VRAM gauges
+    system: true                 # CPU / MEM / GPU / VRAM gauges (+ temperatures), network
     radar: true                  # TELEMETRY
     clock: true                  # CHRONO
     globe: true                  # UPLINK (decoration)
+    load: true                   # LOAD: CPU / MEM / GPU over the last minutes + per-core bars
+    hardware: true               # HARDWARE: GPU and CPU temperature, GPU power, drives, uptime
     pipeline: true               # last turn's latencies
   cinematic_dim: 0.45            # 0-0.9 how much cinematic mode darkens the desktop behind it
   scanlines: true                # cinematic scanline overlay

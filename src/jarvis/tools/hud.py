@@ -108,7 +108,10 @@ async def text_mode(
     return f"Text-only mode, {_title()} — I'll keep my replies on screen." if enabled else f"Voice back on, {_title()}."
 
 
-TILE_NAMES = {"wave": "audio", "spectrum": "spectrum", "system": "system gauges", "radar": "telemetry", "clock": "clock", "globe": "globe", "pipeline": "pipeline"}
+TILE_NAMES = {
+    "wave": "audio", "spectrum": "spectrum", "system": "system gauges", "radar": "telemetry", "clock": "clock", "globe": "globe",
+    "load": "load history", "hardware": "hardware", "pipeline": "pipeline",
+}
 # What people call the instruments → tile id (the 8B model also likes to pass "the clock widget", so match by word).
 TILE_WORDS = {
     "wave": ("wave", "waveform", "audio", "oscilloscope", "sound"),
@@ -117,6 +120,8 @@ TILE_WORDS = {
     "radar": ("radar", "telemetry", "sweep"),
     "clock": ("clock", "time", "date"),
     "globe": ("globe", "earth", "world", "map", "planet"),
+    "load": ("load", "history", "cores", "core", "graph", "graphs"),
+    "hardware": ("hardware", "temperature", "temperatures", "temps", "thermal", "thermals", "drives", "drive", "disk", "disks", "storage"),
     "pipeline": ("pipeline", "latency", "latencies", "timings", "timing"),
 }
 SIZE_STEP = 60
@@ -203,7 +208,10 @@ async def hud_settings(
     instruments: Annotated[bool | None, Field(description="All side instruments (panel / full interface) on or off")] = None,
     tiles_on: Annotated[
         list[str] | str | None,
-        Field(description="Instruments to turn on: wave (audio I/O), spectrum, system (CPU/MEM/VRAM gauges), radar (telemetry), clock, globe, pipeline (latencies)"),
+        Field(
+            description="Instruments to turn on: wave (audio I/O), spectrum, system (CPU/MEM/GPU/VRAM gauges), radar (telemetry), clock, globe, "
+            "load (load history + cores), hardware (temperatures, drives), pipeline (latencies)"
+        ),
     ] = None,
     tiles_off: Annotated[list[str] | str | None, Field(description="Instruments to turn off (same names)")] = None,
     desktop_dim: Annotated[int | None, Field(ge=0, le=90, description="How much the full interface darkens the desktop, percent 0–90")] = None,

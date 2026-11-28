@@ -105,7 +105,7 @@ class AudioCfg(BaseModel):
 
 
 Corner = Literal["bottom-right", "bottom-left", "top-right", "top-left"]
-TILES = ("wave", "spectrum", "system", "radar", "clock", "globe", "pipeline")  # side instruments, see hud/src/widgets.ts
+TILES = ("wave", "spectrum", "system", "radar", "clock", "globe", "load", "hardware", "pipeline")  # instruments, see hud/src/widgets.ts
 
 
 class UICfg(BaseModel):

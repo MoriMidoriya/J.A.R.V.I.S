@@ -81,18 +81,37 @@ class Spectrum(Event):
     bands: list[float]
 
 
+class DiskStat(BaseModel):
+    name: str  # "C:" (Windows) or the mount point
+    used_pct: float
+    free_gb: float
+    total_gb: float
+
+
 class SystemStats(Event):
-    """Every 2 s: what the side widgets show (CPU, RAM, VRAM, network rate, battery)."""
+    """Every 2 s: what the instrument tiles show (jarvis.sysstats collects it). None / empty = this machine cannot
+    report it (no NVIDIA GPU, no thermal zone, no battery …) and the tiles show a dash."""
 
     type: Literal["system.stats"] = "system.stats"
     cpu_pct: float
+    cpu_cores: list[float] = Field(default_factory=list)  # per logical core, %
+    cpu_temp_c: float | None = None
     mem_pct: float
+    mem_used_gb: float | None = None
+    mem_total_gb: float | None = None
+    gpu_name: str | None = None
+    gpu_pct: float | None = None
+    gpu_temp_c: float | None = None
+    gpu_power_w: float | None = None
     vram_used_gb: float | None = None
     vram_total_gb: float | None = None
     net_up_kbps: float = 0.0
     net_down_kbps: float = 0.0
     battery_pct: int | None = None
     plugged: bool | None = None
+    disks: list[DiskStat] = Field(default_factory=list)
+    uptime_s: int | None = None
+    procs: int | None = None
 
 
 class ToolCall(Event):

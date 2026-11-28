@@ -3,9 +3,10 @@
  *  the user's preferences, drives the animated mode switches and talks to the Qt shell through `bridge`. */
 
 import { bridge } from "./bridge";
+import { watchFrames } from "./perf";
 import { ReactorScene } from "./scene";
 import { initSettings, type Action, type PrefPatch } from "./settings";
-import { switchMode as animateSwitch } from "./transitions";
+import { busy, relayout } from "./transitions";
 import { Instruments } from "./widgets";
 import { JarvisSocket, type Corner, type JarvisState, type Mode, type ServerEvent, type TileKind, type UiCommand, type UiPrefs } from "./ws";
 
@@ -13,7 +14,7 @@ const $ = <T extends HTMLElement>(sel: string): T => document.querySelector(sel)
 
 // ---- URL options -------------------------------------------------------------------------------
 // ?mode=compact|panel|cinematic  layout (the Qt shell passes its mode)   ?corner= ?margin=  docking (ditto)
-// ?bg=1 opaque background for browser dev.
+// ?bg=1 opaque background for browser dev.   ?perf=1 log slow frames (see perf.ts).
 const params = new URLSearchParams(location.search);
 const MODES: Mode[] = ["compact", "panel", "cinematic"];
 const CORNERS: Corner[] = ["bottom-right", "bottom-left", "top-right", "top-left"];
@@ -21,10 +22,15 @@ const urlMode = MODES.find((m) => m === params.get("mode")) ?? null;
 const urlCorner = CORNERS.find((c) => c === params.get("corner")) ?? null;
 if (params.get("bg") === "1") document.body.classList.add("bg");
 document.documentElement.style.setProperty("--dock-margin", `${Number(params.get("margin") ?? 24) || 0}px`);
+if (params.get("perf") === "1") watchFrames();
 
 const scene = new ReactorScene($("#scene"));
 const inst = new Instruments();
 const sock = new JarvisSocket();
+// Warm-up: for the first frames, everything only the full interface shows is drawn at 1 % opacity (style.css
+// `body.warming`), so the GPU's first-use costs are paid during the boot read-out, not in the first mode switch.
+document.body.classList.add("warming");
+setTimeout(() => document.body.classList.remove("warming"), 700);
 
 const el = {
   stateText: $("#state-text"),
@@ -43,6 +49,7 @@ const el = {
   form: $<HTMLFormElement>("#input-form"),
   input: $<HTMLInputElement>("#input"),
   metrics: $("#metrics"),
+  hud: $("#hud"),
   dropHint: $("#drop-hint"),
   imagePreview: $("#image-preview"),
   imageClear: $<HTMLButtonElement>("#image-clear"),
@@ -65,7 +72,7 @@ let hotkeys = { text_input: "<ctrl>+<shift>+j", toggle_hud: "<ctrl>+<shift>+h" }
 
 // ---- preferences --------------------------------------------------------------------------------
 // Defaults mirror UICfg (config.py); the backend's hello carries the real ones (settings.yaml overlaid by data/ui.json).
-const TILE_ORDER: TileKind[] = ["wave", "spectrum", "system", "radar", "clock", "globe", "pipeline"]; // = CSS `order` in panel
+const TILE_ORDER: TileKind[] = ["wave", "spectrum", "system", "radar", "clock", "globe", "load", "hardware", "pipeline"]; // = CSS `order` in panel
 const PANEL_MAX_TILES = 3;
 let prefs: UiPrefs = {
   corner: urlCorner ?? "bottom-right",
@@ -76,7 +83,7 @@ let prefs: UiPrefs = {
   show_status: true,
   auto_hide: false,
   widgets: true,
-  tiles: { wave: true, spectrum: true, system: true, radar: true, clock: true, globe: true, pipeline: true },
+  tiles: { wave: true, spectrum: true, system: true, radar: true, clock: true, globe: true, load: true, hardware: true, pipeline: true },
   cinematic_dim: 0.45,
   scanlines: true,
   text_only: false,
@@ -103,7 +110,7 @@ function applyPrefs(p: UiPrefs, { local = false } = {}): void {
   root.setProperty("--idle-opacity", String(p.idle_opacity));
   root.setProperty("--cinematic-dim", String(p.cinematic_dim));
   root.setProperty("--reactor-size", `${p.reactor_size}px`);
-  for (const c of CORNERS) body.classList.toggle(`corner-${c}`, p.corner === c);
+  if (p.corner !== corner) moveToCorner(p.corner);
   body.classList.toggle("no-widgets", !p.widgets);
   body.classList.toggle("no-convo", !p.show_convo && !p.text_only); // text-only: the text *is* the reply, always shown
   body.classList.toggle("no-status", !p.show_status);
@@ -117,28 +124,120 @@ function applyPrefs(p: UiPrefs, { local = false } = {}): void {
   settings.refresh();
 }
 
+// ---- the window's mask ---------------------------------------------------------------------------
+// The Qt window always covers the screen; at rest it is masked down to the HUD box, so the rest of the desktop stays
+// clickable and nothing has to be resized when the layout changes (ui/window.py). Whenever the box has come to rest we
+// tell the window where it is. `seq` is the number of the last mode switch the window asked for: a report that crosses
+// a newer request on the wire describes the old layout, and the window drops it.
+let seq = 0;
+let moving = 0; // layout animations and drags in progress — nothing is reported while the box moves
+function reportBounds(): void {
+  if (moving > 0 || busy()) return;
+  const r = el.hud.getBoundingClientRect();
+  bridge.settle(r.left, r.top, r.width, r.height, seq);
+}
+/** Run something that moves the HUD with the window's mask lifted; report the box once everything is at rest. */
+async function inMotion(run: () => Promise<unknown>): Promise<void> {
+  moving++;
+  bridge.release();
+  try {
+    await run();
+  } finally {
+    moving--;
+    reportBounds();
+  }
+}
+/** What a layout animation needs to know about this page (transitions.ts). The folded-away conversation of a resting
+ *  compact HUD is laid out but invisible, so it must not be "revealed"; a panel or the full interface changing corner
+ *  moves as one box, the compact HUD re-arranges itself around the reactor. */
+const motion = {
+  reactor: scene,
+  skip: (x: HTMLElement) => x.id === "convo" && mode === "compact" && !body.classList.contains("engaged"),
+};
+
+// ---- corner --------------------------------------------------------------------------------------
+let corner: Corner | null = null; // the corner the layout shows, or is on its way to
+let live = false; // false until the backend's first hello: before that, changes are applied without animation
+function moveToCorner(c: Corner): void {
+  corner = c;
+  const apply = (): void => {
+    for (const x of CORNERS) body.classList.toggle(`corner-${x}`, x === c);
+    setDrag(0, 0);
+  };
+  if (live) void inMotion(() => relayout(apply, { ...motion, whole: () => mode !== "compact" }));
+  else apply();
+}
+
+// ---- drag the panel by its header ----------------------------------------------------------------
+// The window has no title bar and never moves (it is the whole screen, masked down to the panel), so the page moves
+// the box itself — with the mask lifted for as long as the button is down. The offset is kept until the mode or the
+// corner changes; the box cannot leave the screen.
+const dragAt = { x: 0, y: 0 };
+function setDrag(x: number, y: number): void {
+  dragAt.x = x;
+  dragAt.y = y;
+  document.documentElement.style.setProperty("--drag-x", `${x}px`);
+  document.documentElement.style.setProperty("--drag-y", `${y}px`);
+}
+el.head.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || mode !== "panel" || moving > 0 || busy() || (e.target as HTMLElement).closest("button")) return;
+  const r = el.hud.getBoundingClientRect();
+  const home = { x: r.left - dragAt.x, y: r.top - dragAt.y }; // where the box sits when it has not been dragged
+  const grab = { x: e.clientX - dragAt.x, y: e.clientY - dragAt.y };
+  const vw = document.documentElement.clientWidth;
+  const vh = document.documentElement.clientHeight;
+  const move = (ev: PointerEvent): void =>
+    setDrag(Math.min(vw - r.width - home.x, Math.max(-home.x, ev.clientX - grab.x)), Math.min(vh - r.height - home.y, Math.max(-home.y, ev.clientY - grab.y)));
+  let over = false;
+  const end = (): void => {
+    if (over) return;
+    over = true;
+    for (const t of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"] as const) el.head.removeEventListener(t, t === "pointermove" ? move : end);
+    body.classList.remove("dragging");
+    moving--;
+    reportBounds();
+  };
+  moving++;
+  bridge.release();
+  body.classList.add("dragging");
+  el.head.addEventListener("pointermove", move);
+  for (const t of ["pointerup", "pointercancel", "lostpointercapture"] as const) el.head.addEventListener(t, end);
+  try {
+    el.head.setPointerCapture(e.pointerId); // keep receiving the pointer when it leaves the header
+  } catch {
+    /* not an active pointer (a synthetic event): the drag still works while the pointer stays on the header */
+  }
+});
+window.addEventListener("resize", () => {
+  setDrag(0, 0); // the screen changed: back to the corner, and tell the window where that is now
+  reportBounds();
+});
+
 // ---- modes --------------------------------------------------------------------------------------
 function setMode(m: Mode): void {
   mode = m;
   for (const x of MODES) body.classList.toggle(x, x === m);
+  setDrag(0, 0); // a dragged panel returns to its corner with any mode change
   layoutTiles();
   el.hbExpand.textContent = m === "cinematic" ? "⤡" : "⤢";
   el.hbExpand.title = m === "cinematic" ? "Panel" : "Full interface  (Ctrl+Shift+M)";
+  idlePower();
   if (m !== "compact") bridge.setVisible(true);
   else if (state === "idle") settle(); // back in the corner: rest (and auto-hide) again after linger_s
 }
 
-/** Run the mode-switch animation (transitions.ts). The folded-away conversation of a resting compact HUD is laid out
- *  but invisible, so it must not be "revealed". */
-function animateTo(m: Mode): Promise<void> {
+/** Run the mode-switch animation (transitions.ts). `n`: the window's number for this switch (see `seq`). */
+function animateTo(m: Mode, n?: number): Promise<void> {
+  if (n) seq = n;
   settings.close();
   window.clearTimeout(lingerTimer); // a pending "rest" must not auto-hide the window mid-switch
   lingerTimer = undefined;
-  return animateSwitch(m, setMode, { skip: (el) => el.id === "convo" && mode === "compact" && !body.classList.contains("engaged") });
+  return inMotion(() => relayout(() => setMode(m), motion));
 }
 
-/** Page-initiated switch (buttons, drawer, Esc, voice). In the Qt shell the window grows first and then calls
- *  window.switchMode (below); in a plain browser tab we just animate in place. */
+/** Page-initiated switch (buttons, drawer, Esc, voice). In the Qt shell the window lifts its mask, updates its own
+ *  idea of the mode (tray, click-through) and calls window.switchMode (below); in a plain browser tab we just
+ *  animate in place. */
 function requestMode(m: Mode): void {
   if (m === mode) return;
   settings.close();
@@ -156,6 +255,7 @@ function engage(): void {
   lingerTimer = undefined;
   body.classList.add("engaged");
   body.classList.remove("resting");
+  idlePower();
   if (prefs.auto_hide && mode === "compact") bridge.setVisible(true);
 }
 function settle(): void {
@@ -163,8 +263,14 @@ function settle(): void {
   lingerTimer = window.setTimeout(() => {
     body.classList.remove("engaged");
     body.classList.add("resting");
+    idlePower();
     if (prefs.auto_hide && mode === "compact") bridge.setVisible(false);
   }, Math.max(0, prefs.linger_s) * 1000);
+}
+/** The resting corner HUD (dimmed, nothing happening) draws the reactor at half rate: nothing in it moves fast, and
+ *  half the frames is half the GPU work for something that may sit on the desktop all day. */
+function idlePower(): void {
+  scene.lowPower = mode === "compact" && body.classList.contains("resting");
 }
 /** Something happened (reminder, notice, tool...): show it, and if nothing else is going on, settle again later. */
 function touch(): void {
@@ -341,10 +447,6 @@ el.hbExpand.onclick = () => requestMode(mode === "cinematic" ? "panel" : "cinema
 el.hbClose.onclick = () => requestMode("compact");
 applyPrefs(prefs, { local: true });
 setMode(urlMode ?? "panel");
-// drag the panel by its header (the Qt window has no title bar)
-el.head.addEventListener("mousedown", (e) => {
-  if (e.button === 0 && mode === "panel" && !(e.target as HTMLElement).closest("button")) bridge.beginDrag();
-});
 
 // ---- input ------------------------------------------------------------------------------------
 el.form.onsubmit = (e) => {
@@ -379,9 +481,15 @@ Object.assign(window as unknown as Record<string, unknown>, {
     el.input.focus();
     el.input.select();
   },
-  setMode,
-  switchMode: (to: Mode) => animateTo(to),
+  setMode: (to: Mode, n?: number) => {
+    // no animation: the window is hidden, or was until now
+    if (n) seq = n;
+    setMode(to);
+    reportBounds();
+  },
+  switchMode: (to: Mode, n?: number) => animateTo(to, n),
   openSettings: () => settings.open(),
+  setAway: (on: boolean) => body.classList.toggle("away", on), // the window is about to be hidden / was just shown: fade
   setPrefs: (patch: PrefPatch) => changePrefs(patch), // tray → "Text only" etc.
 });
 
@@ -499,6 +607,7 @@ function handle(ev: ServerEvent): void {
       setState(ev.state);
       if (ev.pending_confirm) showConfirm(ev.pending_confirm.id, ev.pending_confirm.prompt);
       if (ev.state !== "booting") finishBoot();
+      live = true;
       break;
     case "state":
       setState(ev.state);
@@ -571,7 +680,10 @@ function handle(ev: ServerEvent): void {
 function announce(): void {
   sock.send({ type: "client", kind: bridge.present ? "window" : "browser" });
 }
-bridge.onReady(announce);
+bridge.onReady(() => {
+  announce();
+  reportBounds();
+});
 
 sock.on(handle);
 sock.onConnection = (up) => {

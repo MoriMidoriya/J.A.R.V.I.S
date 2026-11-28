@@ -22,6 +22,8 @@ const TILE_LABEL: Record<TileKind, string> = {
   radar: "Telemetry radar",
   clock: "Chrono",
   globe: "Uplink globe",
+  load: "Load history & cores",
+  hardware: "Hardware & temperatures",
   pipeline: "Pipeline latencies",
 };
 const CORNERS: Corner[] = ["top-left", "top-right", "bottom-left", "bottom-right"];
@@ -132,7 +134,7 @@ export function initSettings(root: HTMLElement, host: SettingsHost) {
   toggle(ov, "Hide completely while idle", (p) => p.auto_hide, (v) => ({ auto_hide: v }), "comes back on “Hey Jarvis”");
 
   // ---- full interface -------------------------------------------------------------------------
-  const fi = section("FULL INTERFACE", "Panel shows up to three instruments; cinematic shows them all.");
+  const fi = section("FULL INTERFACE", "Panel shows the first three that are switched on; cinematic shows them all.");
   toggle(fi, "Instruments", (p) => p.widgets, (v) => ({ widgets: v }));
   const grid = el("div", "s-tiles");
   for (const k of Object.keys(TILE_LABEL) as TileKind[]) {
